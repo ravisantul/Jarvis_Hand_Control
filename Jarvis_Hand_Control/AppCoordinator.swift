@@ -1,0 +1,434 @@
+import Foundation
+import Combine
+import AVFoundation
+import AppKit
+import SwiftUI
+
+@MainActor
+final class AppCoordinator: ObservableObject {
+    enum Mode { case idle, choosing, hands, eyes, head }
+
+    private var isTracking: Bool { mode == .hands || mode == .eyes || mode == .head }
+
+    @Published private(set) var mode = Mode.idle {
+        didSet { modeChanged() }
+    }
+    @Published private(set) var privacyOn = false
+    @Published private(set) var mediaPauseOn = false
+
+    private let help = HelpPanel()
+    private var guideWindow: NSWindow?
+    private var activity: NSObjectProtocol?
+
+    var icon: String {
+        switch mode {
+        case .idle, .choosing: return "waveform"
+        case .hands: return "hand.raised.fill"
+        case .eyes: return "eye"
+        case .head: return "face.smiling"
+        }
+    }
+
+    private func modeChanged() {
+        help.hide()
+        switch mode {
+        case .hands: hud.setMode("Mâini")
+        case .eyes: hud.setMode("Ochi")
+        case .head: hud.setMode("Cap")
+        default: hud.setMode(nil)
+        }
+        // Fără asta, macOS poate încetini o aplicație din fundal (App Nap).
+        if isTracking, activity == nil {
+            activity = ProcessInfo.processInfo.beginActivity(
+                options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
+                reason: "Urmărire în timp real")
+        } else if !isTracking, let current = activity {
+            ProcessInfo.processInfo.endActivity(current)
+            activity = nil
+        }
+    }
+
+    func toggleHelp() {
+        if help.isVisible { help.hide() } else { help.show(mode) }
+    }
+
+    func setPrivacy(_ on: Bool) {
+        _ = features.handle(on ? "privacy" : "privacy off")
+        privacyOn = features.privacy
+    }
+
+    func setMediaPause(_ on: Bool) {
+        _ = features.handle(on ? "media pause" : "media pause off")
+        mediaPauseOn = features.mediaPause
+    }
+
+    func quietMode() {
+        _ = features.handle("quiet mode")
+    }
+
+    func calibrateEyes() {
+        if mode == .eyes {
+            eyes.calibrate()
+            return
+        }
+        startEyes() // prima pornire calibrează automat
+    }
+
+    func showGuide() {
+        if guideWindow == nil {
+            let view = GuideView(coordinator: self, model: diagnostics) { [weak self] in
+                UserDefaults.standard.set(true, forKey: "guideDone")
+                self?.guideWindow?.close()
+            }
+            let window = NSWindow(contentViewController: NSHostingController(rootView: view))
+            window.title = "Bun venit la Jarvis"
+            window.isReleasedWhenClosed = false
+            guideWindow = window
+        }
+        guideWindow?.center()
+        guideWindow?.makeKeyAndOrderFront(nil)
+        NSApplication.shared.activate(ignoringOtherApps: true)
+    }
+
+    var statusText: String {
+        switch mode {
+        case .idle: return "Spune „Hey Jarvis”"
+        case .choosing: return "Spune „head control”, „eye tracking” sau „hand gestures”"
+        case .hands: return "Gesturi active („Exit” oprește)"
+        case .eyes: return "Eye tracking activ („Exit” oprește)"
+        case .head: return "Control cu capul („Exit” oprește)"
+        }
+    }
+
+    private let listener = WakeWordListener()
+    private var lastSeen = Date()
+    private var presenceTimer: Timer?
+    private var holding = false
+    private let voice = VoiceFeedback()
+    private let camera = HandCamera()
+    private let eyeCamera = EyeCamera()
+    private let gestures = GestureController()
+    private let eyes = EyeController()
+    private let head = HeadController()
+    private let features = FeatureHub()
+    private let actions = SystemController()
+    private let hud = HUD()
+    private let diagnostics = DiagnosticsModel()
+    private var diagnosticsWindow: NSWindow?
+
+    init() {
+        listener.onWakeWord = { [weak self] in
+            Task { @MainActor in self?.wake() }
+        }
+        listener.onStopWord = { [weak self] in
+            Task { @MainActor in self?.goIdle() }
+        }
+        // „Exit” nu mai închide aplicația, doar revine în așteptare.
+        listener.onExitWord = { [weak self] in
+            Task { @MainActor in self?.goIdle() }
+        }
+        listener.onHeard = { [weak self] text in
+            Task { @MainActor in
+                guard let self else { return }
+                if self.isTracking { self.quickCommand(text) }
+                guard self.mode == .choosing else { return }
+                if text.contains("head") || text.contains("face") {
+                    self.startHead()
+                } else if text.contains("eye") {
+                    self.startEyes()
+                } else if text.contains("hand") || text.contains("gesture") {
+                    self.startHands()
+                }
+            }
+        }
+        listener.onPhrase = { [weak self] verb, rest in
+            Task { @MainActor in
+                guard let self, self.isTracking else { return }
+                switch verb {
+                case "type": self.actions.typeText(rest)
+                case "open":
+                    if !self.actions.openApp(named: rest) { self.hud.show("Nu găsesc „\(rest)”") }
+                case "calibrate":
+                    let what = rest.lowercased()
+                    if what.contains("gesture") || what.contains("gesturi") {
+                        self.calibrateGestures()
+                    } else {
+                        self.calibrate()
+                    }
+                default: break
+                }
+            }
+        }
+        listener.onUtterance = { [weak self] text in
+            Task { @MainActor in
+                guard let self else { return }
+                // „Where was I” merge și după pauza automată.
+                if text.contains("where was i") { _ = self.features.handle(text); return }
+                guard self.isTracking else { return }
+                if text == "help" || text == "close help" {
+                    self.toggleHelp()
+                    return
+                }
+                if self.featureCommand(text) {
+                    self.privacyOn = self.features.privacy
+                    self.mediaPauseOn = self.features.mediaPause
+                    return
+                }
+                if let command = VoiceCommand.load().first(where: { text.contains($0.phrase.lowercased()) }) {
+                    self.actions.open(command)
+                } else if text == "precision" {
+                    SystemController.precision.toggle()
+                    self.hud.show(SystemController.precision ? "Precizie activă" : "Precizie oprită")
+                } else if text == "magnifier" {
+                    self.eyes.useLoupe.toggle()
+                    self.hud.show(self.eyes.useLoupe ? "Lupă activă" : "Lupă oprită")
+                } else if self.mode == .head, text == "faster" || text == "slower" {
+                    self.head.adjustSpeed(faster: text == "faster")
+                } else if text == "yes" {
+                    self.gestures.confirmQuit()
+                }
+            }
+        }
+        camera.onPresence = { [weak self] in
+            Task { @MainActor in self?.lastSeen = Date() }
+        }
+        // Pauză automată dacă nu mai e nimeni în față timp de un minut.
+        let timer = Timer(timeInterval: 5, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.isTracking,
+                      Date().timeIntervalSince(self.lastSeen) > 60 else { return }
+                self.goIdle()
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        presenceTimer = timer
+        head.onStatus = { [weak self] text in self?.hud.show(text) }
+        features.onStatus = { [weak self] text in self?.hud.show(text) }
+        let face: @Sendable (FaceInfo) -> Void = { [weak self] info in
+            Task { @MainActor in
+                guard let self, self.isTracking else { return }
+                self.features.observe(face: info)
+            }
+        }
+        camera.onFace = face
+        eyeCamera.onFace = face
+        camera.onMessage = { [weak self] text in
+            Task { @MainActor in self?.hud.show(text) }
+        }
+        camera.onShush = { [weak self] in
+            Task { @MainActor in
+                guard let self, self.mode == .hands else { return }
+                _ = self.features.handle("quiet mode")
+            }
+        }
+        gestures.onStatus = { [weak self] text in self?.hud.show(text) }
+        eyes.onStatus = { [weak self] text in self?.hud.show(text) }
+        camera.onPose = { [weak self] hands in
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self, self.mode == .hands else { return }
+                    if !hands.isEmpty { self.lastSeen = Date() }
+                    if self.diagnosticsWindow?.isVisible == true || self.guideWindow?.isVisible == true { self.diagnostics.update(hands) }
+                    self.gestures.handle(hands)
+                }
+            }
+        }
+        eyeCamera.onSample = { [weak self] sample in
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self, self.mode == .eyes || self.mode == .head else { return }
+                    self.lastSeen = Date()
+                    if self.mode == .head {
+                        self.head.handle(sample)
+                    } else {
+                        self.eyes.handle(sample)
+                    }
+                }
+            }
+        }
+        camera.onTrainingDone = { [weak self] success in
+            Task { @MainActor in
+                self?.hud.show(success ? "Gest învățat" : "Antrenare nereușită")
+            }
+        }
+        SystemController.requestAccessibility()
+        listener.start()
+        if !UserDefaults.standard.bool(forKey: "guideDone") {
+            Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                self?.showGuide()
+            }
+        }
+    }
+
+    // Comenzi care trebuie prinse imediat, cât încă privești ținta.
+    private func quickCommand(_ text: String) {
+        let last = text.split(separator: " ").last.map(String.init) ?? ""
+        if last == "this", !holding, actions.holdWindow() {
+            holding = true
+            hud.show("Fereastră aleasă. Privește destinația și spune „there”.")
+            listener.flush()
+        } else if last == "there", holding {
+            holding = false
+            if actions.dropWindow() { hud.show("Mutată") }
+            listener.flush()
+        }
+    }
+
+    func setRomanian(_ romanian: Bool) {
+        if !listener.setRomanian(romanian) { hud.show("Limba nu este disponibilă pe acest Mac") }
+    }
+
+    func editCommands() {
+        _ = VoiceCommand.load()
+        NSWorkspace.shared.open(VoiceCommand.fileURL)
+    }
+
+    private func calibrateGestures() {
+        if mode != .hands { startHands() }
+        Task {
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            if mode == .hands { camera.calibrateThresholds() }
+        }
+    }
+
+    // Comenzile funcțiilor suplimentare.
+    private func featureCommand(_ text: String) -> Bool {
+        if text.contains("quick check") {
+            if mode == .eyes { eyes.quickCheck() } else { hud.show("Doar în modul ochi") }
+        } else if text.contains("save profile") {
+            if mode == .eyes { eyes.saveProfile() } else { hud.show("Doar în modul ochi") }
+        } else if text.contains("comfort zone") {
+            if mode != .hands { startHands() }
+            Task {
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                if mode == .hands { gestures.calibrateCorners() }
+            }
+        } else if text == "draw" {
+            if mode == .hands { gestures.startDrawing() } else { hud.show("Doar în modul mâini") }
+        } else {
+            return features.handle(text)
+        }
+        return true
+    }
+
+    private func wake() {
+        guard mode != .choosing else { return }
+        stopTracking()
+        mode = .choosing
+        hud.show("Head control, eye tracking sau hand gestures?")
+        // Microfonul face pauză, ca Jarvis să nu-și audă propria întrebare.
+        listener.pause()
+        voice.speak("Hello Sir. Head control, eye tracking, or hand gestures?") { [weak self] in
+            self?.listener.resume()
+        }
+    }
+
+    func startHands() {
+        start(.hands) {
+            self.camera.start()
+            self.hud.show("Gesturi active")
+        }
+    }
+
+    func startEyes() {
+        start(.eyes) {
+            self.eyeCamera.start()
+            self.eyes.start()
+        }
+    }
+
+    func startHead() {
+        start(.head) {
+            self.eyeCamera.start()
+            self.hud.show("Mișcă încet capul; clipire lungă = click")
+        }
+    }
+
+    private func start(_ newMode: Mode, then begin: @escaping @MainActor @Sendable () -> Void) {
+        stopTracking()
+        mode = newMode
+        lastSeen = Date()
+        listener.resume()
+        AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
+            Task { @MainActor in
+                // Dacă între timp ai spus „Exit”, nu mai pornim camera.
+                guard let self, self.mode == newMode else { return }
+                if granted {
+                    begin()
+                } else {
+                    self.goIdle()
+                    self.hud.show("Camera nu are permisiune")
+                }
+            }
+        }
+    }
+
+    private func stopTracking() {
+        camera.stop()
+        eyeCamera.stop()
+        gestures.reset()
+        eyes.stop()
+        head.stop()
+        features.stop()
+        holding = false
+    }
+
+    func goIdle() {
+        guard mode != .idle else { return }
+        stopTracking()
+        mode = .idle
+        listener.resume()
+        hud.show("În așteptare. Spune „Hey Jarvis”.")
+    }
+
+    func calibrate() {
+        if mode == .head {
+            hud.show("Controlul cu capul nu cere calibrare. Spune „faster” sau „slower”.")
+            return
+        }
+        if mode == .eyes {
+            eyes.calibrate()
+            return
+        }
+        if mode != .hands { startHands() }
+        Task {
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            if mode == .hands { gestures.calibrate() }
+        }
+    }
+
+    func train(_ gesture: Gesture) {
+        if mode != .hands { startHands() }
+        Task {
+            hud.show("Pregătește gestul: \(gesture.title)")
+            try? await Task.sleep(nanoseconds: 2_500_000_000)
+            guard mode == .hands else { return }
+            hud.show("Ține „\(gesture.title)” și mișcă ușor mâna")
+            camera.train(gesture)
+        }
+    }
+
+    func clearTraining() {
+        camera.clearTraining()
+        hud.show("Antrenament șters")
+    }
+
+    func showDiagnostics() {
+        if mode != .hands { startHands() }
+        if diagnosticsWindow == nil {
+            let view = DiagnosticsView(model: diagnostics, session: camera.session)
+            let window = NSWindow(contentViewController: NSHostingController(rootView: view))
+            window.title = "Jarvis – Diagnostic"
+            window.isReleasedWhenClosed = false
+            diagnosticsWindow = window
+        }
+        diagnosticsWindow?.makeKeyAndOrderFront(nil)
+        NSApplication.shared.activate(ignoringOtherApps: true)
+    }
+
+    func shutdown() {
+        stopTracking()
+        listener.stop()
+    }
+}
