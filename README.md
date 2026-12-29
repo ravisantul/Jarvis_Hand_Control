@@ -12,6 +12,14 @@ Use voice, hand gestures, eye tracking, or head movement to move the cursor and 
 
 > ⚠️ **Prototype notice:** Jarvis is experimental and recent features are still being tested. Accuracy depends on camera quality, lighting, and posture. System control requires explicit macOS permissions.
 
+## 🔮 Talk to Jarvis
+
+Say "Hey Jarvis" and an animated orb appears in the corner. Ask in the same breath or after he answers "Yes?": the weather ("what's the weather in London"), the time or date, a timer ("set a timer for 5 minutes"), "open Safari", a general question (answered by Claude if you add an API key, otherwise by the on-device Apple model), or "hand gestures", "eye tracking" or "head control". You can drag the orb, or click it to talk. Weather comes from Open-Meteo, so the city name is sent to that service.
+
+### Online answers (optional)
+
+Create a key in the [Anthropic Console](https://console.anthropic.com), copy it, then choose **Mai multe → Cheie API Claude…** in the panel. The key is stored in the macOS Keychain. API use is billed to your account, including web searches. When a key is set, general questions and recent conversation turns are sent to Anthropic.
+
 ## Why Jarvis?
 
 Jarvis is a native macOS experiment that combines several Apple frameworks into one interactive assistant:
@@ -34,6 +42,7 @@ Jarvis is a native macOS experiment that combines several Apple frameworks into 
 
 ### Smart features
 
+- **Lost thread** shows, when you return, the window you were in, what you said just before leaving, and your note.
 - **Magnetic cursor** snaps to nearby buttons, links, and fields.
 - **Precision mode** slows the pointer for small targets.
 - **Multi-monitor support** for pointing and window dragging.
@@ -91,7 +100,7 @@ Commands are in English. Romanian can be selected from the panel for the core co
 
 | Say | Action |
 |---|---|
-| "Hey Jarvis" | Ask which control mode to start |
+| "Hey Jarvis …" | Talk to the assistant |
 | "Hand gestures" / "Eye tracking" / "Head control" | Start a mode |
 | "Stop Jarvis" or "Exit" | Return to idle |
 | "Help" | Show or hide the gestures of the current mode |
@@ -116,7 +125,8 @@ Commands are in English. Romanian can be selected from the panel for the core co
 | "Media pause" / "Media pause off" | Pause media when you look away |
 | "Quiet mode" | Mute, and run a Shortcut named `Jarvis DND` if present |
 | "Save layout" / "Restore layout" | Window positions |
-| "Where was I" | Raise the window you used before leaving |
+| "Where was I" | Show the lost-thread card, with a button back to your window |
+| "Note …" / "Remember …" | Attach a note to the lost thread |
 | "Draw" | Draw a circle for a screenshot or a Z to undo |
 
 ### Hand gestures
@@ -153,7 +163,7 @@ Commands are in English. Romanian can be selected from the panel for the core co
 
 ## 🎯 Calibration
 
-- **Eyes:** follow the red dot on every monitor. Each calibration is combined with earlier ones, and the previous model is kept if it scores better on the check points.
+- **Eyes:** follow the red dot on every monitor. Round one uses shrinking points and diagonal sweeps with your head still; round two uses horizontal and vertical sweeps with natural head movement. Center, edge and corner accuracy is then checked (about two minutes per monitor). Each calibration is combined with earlier ones, and the previous model is kept if it scores better on the check points.
 - **Hands:** hand area and gesture thresholds are averaged with earlier values. Trained gesture samples accumulate.
 - **Head:** no calibration needed.
 
@@ -190,7 +200,10 @@ Jarvis_Hand_Control/
 ├── WakeWordListener.swift         Voice commands
 ├── VoiceFeedback.swift            Spoken replies
 ├── SystemController.swift         Mouse, keyboard, windows, apps
+├── Assistant.swift                Orb, dialogue, weather
+├── ClaudeClient.swift             Online answers and API key
 ├── Features.swift                 Privacy, media, layouts
+├── LostThread.swift               Lost-thread card
 ├── Assist.swift                   Magnet, magnifier, custom commands
 ├── Overlay.swift                  Indicator and diagnostics
 ├── DataFileLoader.swift           Data file helper
@@ -205,9 +218,10 @@ For a module-level guide, see [Architecture](docs/ARCHITECTURE.md).
 - Eye calibration **does store small grayscale crops of your eyes**, as numbers, together with head pose and screen points.
 - Hand training stores landmark coordinates.
 - This data stays in the app's preferences and in `~/Library/Application Support/Jarvis_Hand_Control`. Delete that folder to remove eye data.
-- The app's code does not send tracking data over the network.
+- The app's code does not send tracking data over the network. Weather requests send the city name to Open-Meteo. With an API key, general questions are sent to Anthropic.
 - Speech may be processed by Apple when on-device recognition is unavailable.
 - The microphone stays active while the app is running.
+- Lost thread is off by default. When on, the last three spoken phrases are kept in memory and written to `thread.json` when you step away. They may include other people speaking nearby. Use **Delete** on the card to remove them.
 
 ## 🛠️ Troubleshooting
 

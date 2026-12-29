@@ -31,11 +31,17 @@ struct PanelView: View {
                 get: { coordinator.privacyOn }, set: { coordinator.setPrivacy($0) }))
             Toggle("Media pause (când nu privești)", isOn: Binding(
                 get: { coordinator.mediaPauseOn }, set: { coordinator.setMediaPause($0) }))
-            Button("Quiet mode") { coordinator.quietMode() }
+            Toggle("Firul pierdut (ține minte ce spui)", isOn: Binding(
+                get: { coordinator.threadOn }, set: { coordinator.setThread($0) }))
+            HStack {
+                Button("Unde am rămas?") { coordinator.showThread() }
+                Button("Quiet mode") { coordinator.quietMode() }
+            }
 
             Divider()
 
             Menu("Mai multe") {
+                Button("Cheie API Claude…") { APIKey.askUser() }
                 Button("Ghid de pornire") { coordinator.showGuide() }
                 Button("Diagnostic") { coordinator.showDiagnostics() }
                 Menu("Antrenează gest") {

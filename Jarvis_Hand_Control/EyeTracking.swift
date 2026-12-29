@@ -331,6 +331,7 @@ final class EyeController {
         var duration: Double
         var settle: Double
         var test: Int? // numărul punctului de verificare
+        var note: String? = nil // instrucțiune afișată la început
     }
     private var segments: [Segment] = []
     private var segmentStart = Date()
@@ -446,30 +447,60 @@ final class EyeController {
         previous = model ?? GazeModel.load(layout: layout)
         flushClicks()
         quick = false
-        let grid: [CGFloat] = [0.05, 0.5, 0.95]
-        let checks: [(CGFloat, CGFloat)] = [(0.5, 0.5), (0.25, 0.25), (0.75, 0.75), (0.75, 0.25), (0.25, 0.75)]
         segments = []
         for screen in screens {
-            for v in grid {
-                for u in grid {
-                    let p = CGPoint(x: u, y: v)
-                    segments.append(Segment(screen: screen, from: p, to: p, duration: 2.2, settle: 1))
-                }
+            func point(_ u: CGFloat, _ v: CGFloat, test: Int? = nil) -> Segment {
+                let p = CGPoint(x: u, y: v)
+                return Segment(screen: screen, from: p, to: p, duration: 2.3, settle: 1, test: test)
             }
-            // Punct în mișcare: sute de exemple între punctele fixe.
-            for (index, v) in [0.08, 0.36, 0.64, 0.92].enumerated() {
-                let ends: [CGFloat] = index % 2 == 0 ? [0.04, 0.96] : [0.96, 0.04]
-                segments.append(Segment(screen: screen, from: CGPoint(x: ends[0], y: v),
-                                        to: CGPoint(x: ends[1], y: v), duration: 5.5, settle: 0.8))
+            func sweep(_ a: (CGFloat, CGFloat), _ b: (CGFloat, CGFloat)) -> Segment {
+                // Sensul este ales la întâmplare.
+                let ends = [CGPoint(x: a.0, y: a.1), CGPoint(x: b.0, y: b.1)].shuffled()
+                return Segment(screen: screen, from: ends[0], to: ends[1], duration: 5.5, settle: 0.8)
             }
+            // Introducerea unei runde lasă timp pentru citit.
+            func intro(_ segment: Segment, _ text: String) -> Segment {
+                var first = segment
+                first.note = text
+                first.duration += 2.5
+                first.settle += 2.5
+                return first
+            }
+
+            // Runda 1: capul nemișcat. 9 puncte de grilă + 4 intermediare, apoi diagonale.
+            let edge: [CGFloat] = [0.04, 0.5, 0.96]
+            var still = edge.flatMap { v in edge.map { u in point(u, v) } }
+            still += [point(0.27, 0.27), point(0.73, 0.27), point(0.27, 0.73), point(0.73, 0.73)]
+            still.shuffle()
+            still[0] = intro(still[0], "Runda 1: ține capul nemișcat, mișcă doar ochii")
+            segments += still
+            segments += [sweep((0.04, 0.04), (0.96, 0.96)), sweep((0.96, 0.04), (0.04, 0.96))]
+
+            // Runda 2: capul urmează natural punctul. Orizontal și vertical.
+            var moving = [CGFloat(0.06), 0.5, 0.94].map { sweep((0.04, $0), (0.96, $0)) }
+            moving += [CGFloat(0.06), 0.5, 0.94].map { sweep(($0, 0.04), ($0, 0.96)) }
+            moving.shuffle()
+            moving[0] = intro(moving[0], "Runda 2: întoarce natural capul după punct")
+            segments += moving
+            segments += [point(0.04, 0.04), point(0.96, 0.04), point(0.96, 0.96), point(0.04, 0.96)].shuffled()
         }
+
+        // Verificare separată: centru, margini și colțuri, în ordine aleatorie.
+        let checks: [(CGFloat, CGFloat)] = [(0.5, 0.5), (0.35, 0.65), (0.65, 0.35),
+                                            (0.5, 0.07), (0.5, 0.93), (0.07, 0.5), (0.93, 0.5),
+                                            (0.1, 0.1), (0.9, 0.9)]
         var id = 0
         for screen in screens {
-            for (u, v) in checks {
+            var list: [Segment] = []
+            for (u, v) in checks.shuffled() {
                 let p = CGPoint(x: u, y: v)
-                segments.append(Segment(screen: screen, from: p, to: p, duration: 2.4, settle: 1, test: id))
+                list.append(Segment(screen: screen, from: p, to: p, duration: 2.3, settle: 1, test: id))
                 id += 1
             }
+            list[0].note = "Verificare: privește ca de obicei"
+            list[0].duration += 2
+            list[0].settle += 2
+            segments += list
         }
         training = []
         tests = []
@@ -477,7 +508,7 @@ final class EyeController {
         model = nil
         loupe.hide()
         segmentStart = Date().addingTimeInterval(2)
-        onStatus?("Calibrare: urmărește punctul roșu cu privirea, natural")
+        onStatus?("Calibrare: privește centrul punctului roșu")
         showDot(at: segments[0].from, on: segments[0].screen)
     }
 
@@ -645,7 +676,17 @@ final class EyeController {
             return CGPoint(x: segment.from.x + (segment.to.x - segment.from.x) * progress,
                            y: segment.from.y + (segment.to.y - segment.from.y) * progress)
         }
-        showDot(at: position(elapsed), on: segment.screen)
+        if let note = segment.note {
+            onStatus?(note)
+            segments[0].note = nil
+        }
+        // Punctele fixe se micșorează, ca privirea să rămână pe centru.
+        var size: CGFloat = 24
+        if segment.from == segment.to {
+            let progress = max(0, min(1, (elapsed - segment.settle + 1) / (segment.duration - segment.settle + 1)))
+            size = 44 - 32 * CGFloat(progress)
+        }
+        showDot(at: position(elapsed), on: segment.screen, size: size)
 
         let typical = openness.isEmpty ? 0 : openness.reduce(0, +) / Double(openness.count)
         if elapsed > segment.settle, sample.openness > typical * 0.7 {
@@ -693,7 +734,24 @@ final class EyeController {
             baseline = open
             save()
             let before = outcome.before.map { " (înainte: \(Int($0)))" } ?? ""
-            onStatus?("Calibrare salvată. Eroare: \(Int(result.error)) puncte\(before)")
+            let edges = outcome.edges.isFinite ? ", margini: \(Int(outcome.edges))" : ""
+            onStatus?("Calibrare salvată. Eroare: \(Int(result.error))\(edges)\(before)")
+        }
+    }
+
+    // Punctele de verificare aflate departe de centrul întregului set de pe monitorul lor.
+    nonisolated private static func outerTests(
+        _ tests: [(features: [Double], point: CGPoint, id: Int)]
+    ) -> [(features: [Double], point: CGPoint, id: Int)] {
+        // Fiecare monitor are 9 puncte, cu id-uri consecutive.
+        let screens = Dictionary(grouping: tests, by: { $0.id / 9 })
+        return screens.values.flatMap { group -> [(features: [Double], point: CGPoint, id: Int)] in
+            let xs = group.map(\.point.x), ys = group.map(\.point.y)
+            let width = xs.max()! - xs.min()!, height = ys.max()! - ys.min()!
+            let midX = (xs.max()! + xs.min()!) / 2, midY = (ys.max()! + ys.min()!) / 2
+            return group.filter {
+                abs($0.point.x - midX) > width * 0.35 || abs($0.point.y - midY) > height * 0.35
+            }
         }
     }
 
@@ -703,7 +761,7 @@ final class EyeController {
         _ tests: [(features: [Double], point: CGPoint, id: Int)],
         _ old: GazeModel?,
         _ layout: String
-    ) -> (model: GazeModel, before: Double?) {
+    ) -> (model: GazeModel, before: Double?, edges: Double) {
         let count = today[0].features.count
         let history = GazeExample.load(layout: layout).filter { $0.f.count == count }
         var best = build(today, tests)
@@ -714,18 +772,27 @@ final class EyeController {
             if combined.error < best.error { best = combined }
         }
         var before: Double?
+        var keptOld = false
         if var old, old.mean.count == count {
             let error = old.score(tests)
             before = error
             if error < best.error {
                 old.error = error
                 best = old
+                keptOld = true
             }
         }
         let added = today.map { GazeExample(f: $0.features, x: Double($0.point.x), y: Double($0.point.y)) }
             + tests.map { GazeExample(f: $0.features, x: Double($0.point.x), y: Double($0.point.y)) }
         GazeExample.save(history + added, layout: layout)
-        return (best, before)
+        // Marginile și colțurile, măsurate înainte ca punctele de verificare să fie învățate.
+        let outer = outerTests(tests)
+        let edges = best.score(outer)
+        if !keptOld {
+            for test in tests { best.add(test.features, test.point) }
+            best.solve()
+        }
+        return (best, before, edges)
     }
 
     nonisolated private static func build(
@@ -748,7 +815,6 @@ final class EyeController {
             let median = errors.sorted()[errors.count / 2]
             if median < best.error { best = (median, lambda) }
         }
-        for test in tests { result.add(test.features, test.point) }
         result.lambda = best.lambda
         result.solve()
         result.error = best.error
@@ -763,7 +829,7 @@ final class EyeController {
         }.min { hypot($0.x - point.x, $0.y - point.y) < hypot($1.x - point.x, $1.y - point.y) } ?? point
     }
 
-    private func showDot(at position: CGPoint, on screen: CGDirectDisplayID) {
+    private func showDot(at position: CGPoint, on screen: CGDirectDisplayID, size: CGFloat = 24) {
         if dot == nil {
             let panel = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
                                 backing: .buffered, defer: false)
@@ -775,16 +841,16 @@ final class EyeController {
             let view = NSView()
             view.wantsLayer = true
             view.layer?.backgroundColor = NSColor.systemRed.cgColor
-            view.layer?.cornerRadius = 12
             view.layer?.borderColor = NSColor.white.cgColor
-            view.layer?.borderWidth = 8
             panel.contentView = view
             dot = panel
         }
         let area = CGDisplayBounds(screen)
-        dot?.setFrame(appKitRect(CGRect(x: area.minX + position.x * area.width - 12,
-                                        y: area.minY + position.y * area.height - 12,
-                                        width: 24, height: 24)), display: true)
+        dot?.contentView?.layer?.cornerRadius = size / 2
+        dot?.contentView?.layer?.borderWidth = size / 4
+        dot?.setFrame(appKitRect(CGRect(x: area.minX + position.x * area.width - size / 2,
+                                        y: area.minY + position.y * area.height - size / 2,
+                                        width: size, height: size)), display: true)
         dot?.orderFrontRegardless()
     }
 }

@@ -5,6 +5,7 @@ final class VoiceFeedback: NSObject, AVSpeechSynthesizerDelegate, @unchecked Sen
     private let synthesizer = AVSpeechSynthesizer()
     private var completion: (() -> Void)?
     private var current: AVSpeechUtterance?
+    var onWord: (() -> Void)?
 
     override init() {
         super.init()
@@ -18,6 +19,12 @@ final class VoiceFeedback: NSObject, AVSpeechSynthesizerDelegate, @unchecked Sen
         current = utterance
         self.completion = completion
         synthesizer.speak(utterance)
+    }
+
+    func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer,
+                           willSpeakRangeOfSpeechString characterRange: NSRange,
+                           utterance: AVSpeechUtterance) {
+        DispatchQueue.main.async { self.onWord?() }
     }
 
     func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {

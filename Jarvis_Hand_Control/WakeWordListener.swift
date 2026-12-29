@@ -4,7 +4,8 @@ import Speech
 
 // Toată starea se modifică doar pe firul principal.
 final class WakeWordListener: @unchecked Sendable {
-    var onWakeWord: (() -> Void)?
+    var onWakeWord: ((String) -> Void)? // ce ai spus după „Hey Jarvis”
+    var onWakeHeard: (() -> Void)?
     var onStopWord: (() -> Void)?
     var onExitWord: (() -> Void)?
     var onPhrase: ((String, String) -> Void)?
@@ -16,6 +17,7 @@ final class WakeWordListener: @unchecked Sendable {
     private let engine = AVAudioEngine()
     private var recognizer = SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
     var onUtterance: ((String) -> Void)?
+    var onSpeech: ((String) -> Void)? // textul original, netradus
 
     // Cuvintele românești sunt traduse în comenzile interne.
     private static let romanian = [
@@ -108,7 +110,7 @@ final class WakeWordListener: @unchecked Sendable {
 
         let request = SFSpeechAudioBufferRecognitionRequest()
         request.shouldReportPartialResults = true
-        request.contextualStrings = ["Hey Jarvis", "Stop Jarvis", "Exit", "help", "quick check", "save profile", "comfort zone", "calibrate gestures",
+        request.contextualStrings = ["Hey Jarvis", "Stop Jarvis", "Exit", "help", "note", "remember", "quick check", "save profile", "comfort zone", "calibrate gestures",
                                      "privacy", "save layout", "restore layout", "where was I", 
                                      "quiet mode", "draw", "media pause",
                                      "head control", "eye tracking", "hand gestures", "Open", "Type", "Calibrate"]
@@ -155,9 +157,19 @@ final class WakeWordListener: @unchecked Sendable {
                 } else if !isPhrase, text.contains("stop jarvis") {
                     self.onStopWord?()
                     self.beginSession()
-                } else if !isPhrase, text.contains("hey jarvis") || text.contains("hi jarvis") {
-                    self.onWakeWord?()
-                    self.beginSession()
+                } else if text.contains("hey jarvis") || text.contains("hi jarvis") {
+                    self.onWakeHeard?()
+                    // Așteptăm să termini fraza, ca să luăm și întrebarea.
+                    let work = DispatchWorkItem {
+                        guard current == self.generation else { return }
+                        let parts = spoken.split(separator: " ")
+                        let index = parts.lastIndex { $0.lowercased().contains("jarvis") }
+                        let rest = index.map { parts[($0 + 1)...].joined(separator: " ") } ?? ""
+                        self.onWakeWord?(rest)
+                        self.beginSession()
+                    }
+                    self.silence = work
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.3, execute: work)
                 } else if failure != nil {
                     print("Recunoaștere vocală: \(failure ?? "")")
                     self.restart(after: 1, ifStill: current)
@@ -170,6 +182,7 @@ final class WakeWordListener: @unchecked Sendable {
                             let rest = spoken.split(separator: " ").dropFirst().joined(separator: " ")
                             self.onPhrase?(verb, rest)
                         } else {
+                            self.onSpeech?(spoken)
                             self.onUtterance?(text)
                         }
                         self.beginSession()

@@ -15,6 +15,21 @@ final class AppCoordinator: ObservableObject {
     }
     @Published private(set) var privacyOn = false
     @Published private(set) var mediaPauseOn = false
+    @Published private(set) var threadOn = UserDefaults.standard.bool(forKey: "lostThread")
+    private let thread = LostThread()
+    private let orb = Orb()
+    private let brain = Brain()
+    private var conversing = false
+    private var conversation = 0
+
+    func setThread(_ on: Bool) {
+        thread.isOn = on
+        threadOn = on
+    }
+
+    func showThread() {
+        thread.show()
+    }
 
     private let help = HelpPanel()
     private var guideWindow: NSWindow?
@@ -92,7 +107,7 @@ final class AppCoordinator: ObservableObject {
 
     var statusText: String {
         switch mode {
-        case .idle: return "Spune „Hey Jarvis”"
+        case .idle: return "Spune „Hey Jarvis” și apoi ce vrei"
         case .choosing: return "Spune „head control”, „eye tracking” sau „hand gestures”"
         case .hands: return "Gesturi active („Exit” oprește)"
         case .eyes: return "Eye tracking activ („Exit” oprește)"
@@ -117,9 +132,16 @@ final class AppCoordinator: ObservableObject {
     private var diagnosticsWindow: NSWindow?
 
     init() {
-        listener.onWakeWord = { [weak self] in
-            Task { @MainActor in self?.wake() }
+        listener.onWakeWord = { [weak self] command in
+            Task { @MainActor in self?.wake(command) }
         }
+        listener.onWakeHeard = { [weak self] in
+            Task { @MainActor in self?.orb.show(.listening) }
+        }
+        voice.onWord = { [weak self] in
+            MainActor.assumeIsolated { self?.orb.model.lastWord = Date() }
+        }
+        orb.onTap = { [weak self] in self?.wake("") }
         listener.onStopWord = { [weak self] in
             Task { @MainActor in self?.goIdle() }
         }
@@ -143,7 +165,12 @@ final class AppCoordinator: ObservableObject {
         }
         listener.onPhrase = { [weak self] verb, rest in
             Task { @MainActor in
-                guard let self, self.isTracking else { return }
+                guard let self else { return }
+                if self.conversing {
+                    self.converse(verb + " " + rest)
+                    return
+                }
+                guard self.isTracking else { return }
                 switch verb {
                 case "type": self.actions.typeText(rest)
                 case "open":
@@ -163,7 +190,7 @@ final class AppCoordinator: ObservableObject {
             Task { @MainActor in
                 guard let self else { return }
                 // „Where was I” merge și după pauza automată.
-                if text.contains("where was i") { _ = self.features.handle(text); return }
+                if text.contains("where was i") { return } // tratat de „Firul pierdut”
                 guard self.isTracking else { return }
                 if text == "help" || text == "close help" {
                     self.toggleHelp()
@@ -208,6 +235,7 @@ final class AppCoordinator: ObservableObject {
             Task { @MainActor in
                 guard let self, self.isTracking else { return }
                 self.features.observe(face: info)
+                self.thread.observe(present: info.count > 0)
             }
         }
         camera.onFace = face
@@ -219,6 +247,21 @@ final class AppCoordinator: ObservableObject {
             Task { @MainActor in
                 guard let self, self.mode == .hands else { return }
                 _ = self.features.handle("quiet mode")
+            }
+        }
+        listener.onSpeech = { [weak self] phrase in
+            Task { @MainActor in
+                guard let self else { return }
+                if self.conversing {
+                    self.converse(phrase)
+                    return
+                }
+                self.thread.heard(phrase)
+                let plain = phrase.lowercased()
+                    .folding(options: .diacriticInsensitive, locale: Locale(identifier: "ro_RO"))
+                if plain.contains("where was i") || plain.contains("unde am ramas") {
+                    self.thread.show()
+                }
             }
         }
         gestures.onStatus = { [weak self] text in self?.hud.show(text) }
@@ -312,15 +355,71 @@ final class AppCoordinator: ObservableObject {
         return true
     }
 
-    private func wake() {
-        guard mode != .choosing else { return }
-        stopTracking()
-        mode = .choosing
-        hud.show("Head control, eye tracking sau hand gestures?")
-        // Microfonul face pauză, ca Jarvis să nu-și audă propria întrebare.
+    private func wake(_ command: String) {
+        thread.showIfUnseen()
+        if command.isEmpty {
+            reply("Yes?", keepListening: true)
+        } else {
+            converse(command)
+        }
+    }
+
+    // O singură comandă sau întrebare din dialog.
+    private func converse(_ command: String) {
+        conversing = false
+        let q = command.lowercased()
+        orb.show(.thinking, caption: command)
+        if q.contains("hand gesture") || q.contains("hand control") {
+            startHands()
+            reply("Hand control on.")
+        } else if q.contains("eye tracking") || q.contains("eye control") {
+            startEyes()
+            reply("Eye tracking on.")
+        } else if q.contains("head control") || q.contains("head tracking") {
+            startHead()
+            reply("Head control on.")
+        } else if q.hasPrefix("exit") || q.hasPrefix("stop") {
+            goIdle()
+            reply("Goodbye.")
+        } else if q.hasPrefix("open ") {
+            let name = String(command.dropFirst(5))
+            reply(actions.openApp(named: name) ? "Opening \(name)." : "I couldn't find \(name).")
+        } else if q.hasPrefix("type ") {
+            actions.typeText(String(command.dropFirst(5)))
+            orb.hide()
+        } else {
+            let turn = conversation
+            Task {
+                let text = await brain.answer(command)
+                // Dacă între timp ai început altceva, răspunsul vechi nu mai contează.
+                guard turn == conversation else { return }
+                reply(text, keepListening: brain.needsCity)
+            }
+        }
+    }
+
+    private func reply(_ text: String, keepListening: Bool = false) {
+        conversation += 1
+        let turn = conversation
+        conversing = false
+        orb.show(.speaking, caption: text)
+        // Microfonul face pauză, ca Jarvis să nu se audă pe sine.
         listener.pause()
-        voice.speak("Hello Sir. Head control, eye tracking, or hand gestures?") { [weak self] in
-            self?.listener.resume()
+        voice.speak(text) { [weak self] in
+            guard let self, turn == self.conversation else { return }
+            self.listener.resume()
+            guard keepListening else {
+                self.orb.hide(after: 4)
+                return
+            }
+            self.conversing = true
+            self.orb.show(.listening, caption: text)
+            Task {
+                try? await Task.sleep(nanoseconds: 9_000_000_000)
+                guard turn == self.conversation, self.conversing else { return }
+                self.conversing = false
+                self.orb.hide()
+            }
         }
     }
 
@@ -375,6 +474,7 @@ final class AppCoordinator: ObservableObject {
     }
 
     func goIdle() {
+        orb.hide(after: 3)
         guard mode != .idle else { return }
         stopTracking()
         mode = .idle
