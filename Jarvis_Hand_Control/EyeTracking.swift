@@ -387,10 +387,26 @@ private struct GazeModel: Codable, Sendable {
     static var folder: URL { VoiceCommand.fileURL.deletingLastPathComponent() }
 
     static func load(layout: String) -> GazeModel? {
-        guard let data = try? Data(contentsOf: url("eye-v2", layout: layout)),
-              let model = try? JSONDecoder().decode(GazeModel.self, from: data),
-              model.layout == layout else { return nil }
-        return model
+        let decoder = JSONDecoder()
+        decoder.nonConformingFloatDecodingStrategy = .convertFromString(
+            positiveInfinity: "inf", negativeInfinity: "-inf", nan: "nan")
+        func read(_ file: URL) -> GazeModel? {
+            guard let data = try? Data(contentsOf: file) else { return nil }
+            return try? decoder.decode(GazeModel.self, from: data)
+        }
+        if let exact = read(url("eye-v2", layout: layout)) { return exact }
+        // Alt aranjament raportat de sistem: folosim cea mai nouă calibrare existentă.
+        return files("eye-v2-").lazy.compactMap(read).first
+    }
+
+    // Fișierele cu un anumit prefix, cele mai noi primele.
+    static func files(_ prefix: String) -> [URL] {
+        let all = (try? FileManager.default.contentsOfDirectory(
+            at: folder, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
+        func date(_ url: URL) -> Date {
+            (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+        }
+        return all.filter { $0.lastPathComponent.hasPrefix(prefix) }.sorted { date($0) > date($1) }
     }
 
     // Eroarea pe punctele de verificare de azi.
@@ -419,7 +435,7 @@ private struct GazeExample: Codable, Sendable {
 
     static func save(_ items: [GazeExample], layout: String) {
         // Păstrăm cele mai noi 4000, ca fișierul să nu crească la nesfârșit.
-        try? JSONEncoder().encode(Array(items.suffix(4000)))
+        try? JSONEncoder().encode(Array(items.suffix(6000)))
             .write(to: GazeModel.url("eye-data", layout: layout), options: .atomic)
     }
 }
@@ -546,13 +562,29 @@ final class EyeController {
         monitor = NSEvent.addGlobalMonitorForEvents(matching: .leftMouseDown) { [weak self] event in
             self?.learn(from: event)
         }
-        if let saved = GazeModel.load(layout: layout) {
+        if let saved = GazeModel.load(layout: layout) ?? rebuild() {
             model = saved
             baseline = saved.openness
-            onStatus?("Eye tracking activ")
+            onStatus?("Calibrare salvată încărcată")
         } else {
             calibrate()
         }
+    }
+
+    // Dacă modelul lipsește, îl refacem din exemplele păstrate pe disc.
+    private func rebuild() -> GazeModel? {
+        for file in GazeModel.files("eye-data-") {
+            guard let data = try? Data(contentsOf: file),
+                  let items = try? JSONDecoder().decode([GazeExample].self, from: data) else { continue }
+            let usable = items.filter { $0.f.count >= GazeModel.imageCount }
+            guard usable.count > 200 else { continue }
+            var result = GazeModel(training: usable.map { (features: $0.f, point: CGPoint(x: $0.x, y: $0.y)) })
+            result.image.lambda = 100
+            result.solve()
+            result.layout = layout
+            return result
+        }
+        return nil
     }
 
     func calibrate() {
@@ -569,9 +601,11 @@ final class EyeController {
                 Segment(screen: screen, from: CGPoint(x: a.0, y: a.1), to: CGPoint(x: b.0, y: b.1),
                         duration: 3.6, settle: 0.4)
             }
-            // 9 puncte în ordine aleatorie, apoi un traseu continuu în toate direcțiile.
+            // 13 puncte în ordine aleatorie, apoi un traseu continuu în toate direcțiile.
             let edge: [CGFloat] = [0.05, 0.5, 0.95]
-            var points = edge.flatMap { v in edge.map { u in point(u, v) } }.shuffled()
+            var points = edge.flatMap { v in edge.map { u in point(u, v) } }
+            points += [point(0.27, 0.27), point(0.73, 0.27), point(0.27, 0.73), point(0.73, 0.73)]
+            points.shuffle()
             points[0].note = "Privește punctul roșu"
             points[0].duration += 1.5
             points[0].settle += 1.5
@@ -717,6 +751,7 @@ final class EyeController {
         let location = cg.location
         clicks.append(GazeExample(f: features, x: Double(location.x), y: Double(location.y)))
         clicksLayout = layout
+        if clicks.count >= 5 { flushClicks() }
         let current = round
         Task {
             // Rezolvarea modelului nu mai întrerupe mișcarea cursorului.
@@ -749,9 +784,15 @@ final class EyeController {
 
     private func save() {
         guard let model else { return }
-        let url = GazeModel.url("eye-v2", layout: model.layout)
-        DispatchQueue.global(qos: .utility).async {
-            try? JSONEncoder().encode(model).write(to: url)
+        do {
+            let encoder = JSONEncoder()
+            encoder.nonConformingFloatEncodingStrategy = .convertToString(
+                positiveInfinity: "inf", negativeInfinity: "-inf", nan: "nan")
+            // Scriere imediată: rămâne salvat chiar dacă oprești aplicația din Xcode.
+            try encoder.encode(model).write(to: GazeModel.url("eye-v2", layout: model.layout), options: .atomic)
+        } catch {
+            print("Calibrare nesalvată: \(error)")
+            onStatus?("Nu am putut salva calibrarea: \(error.localizedDescription)")
         }
     }
 

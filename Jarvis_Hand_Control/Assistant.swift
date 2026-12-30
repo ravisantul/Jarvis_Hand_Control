@@ -15,6 +15,8 @@ final class OrbModel: ObservableObject {
     @Published var lastWord = Date.distantPast
     @Published var level = 0.0 // vocea ta
     @Published var failed = false
+    @Published var symbol: String? // iconița care orbitează creierul (vreme, sunet etc.)
+    @Published var away = false    // particulele sunt plecate
 }
 
 struct OrbView: View {
@@ -24,17 +26,6 @@ struct OrbView: View {
 
     var body: some View {
         VStack(spacing: 8) {
-            TimelineView(.animation) { timeline in
-                Canvas { context, size in
-                    draw(&context, size, at: timeline.date)
-                }
-            }
-            .frame(width: 260, height: 220)
-            .scaleEffect(hover ? 1.08 : 1)
-            .animation(.spring(duration: 0.3), value: hover)
-            .onHover { hover = $0 }
-            .onTapGesture(perform: tapped)
-
             if !model.caption.isEmpty {
                 Text(model.caption)
                     .font(.callout)
@@ -44,6 +35,19 @@ struct OrbView: View {
                     .padding(10)
                     .background(Color.black.opacity(0.75), in: RoundedRectangle(cornerRadius: 12))
             }
+
+            TimelineView(.animation) { timeline in
+                Canvas { context, size in
+                    draw(&context, size, at: timeline.date)
+                }
+            }
+            .frame(width: 260, height: 220)
+            .opacity(model.away ? 0 : 1)
+            .animation(.easeInOut(duration: 0.2), value: model.away)
+            .scaleEffect(hover ? 1.08 : 1)
+            .animation(.spring(duration: 0.3), value: hover)
+            .onHover { hover = $0 }
+            .onTapGesture(perform: tapped)
         }
         .frame(width: 280)
         .frame(maxHeight: .infinity, alignment: .bottom)
@@ -55,7 +59,7 @@ struct OrbView: View {
         let voice = model.state == .listening ? model.level : 0
         let energy = max(pulse, voice)
         let speed = model.state == .thinking ? 2.4 : (model.state == .speaking ? 1.3 : 0.6)
-        let scale = size.width * 0.44 * CGFloat(1 + sin(time * 1.8) * 0.012 + energy * 0.07)
+        let scale = size.width * 0.34 * CGFloat(1 + sin(time * 1.8) * 0.012 + energy * 0.07)
         let turn = sin(time * 0.6) * 0.45 // legănare ușoară, ca un obiect 3D
 
         let color: Color
@@ -76,11 +80,39 @@ struct OrbView: View {
         }
 
         context.blendMode = .plusLighter
+        if let symbol = model.symbol {
+            let angle = time * 1.4
+            let spot = CGPoint(x: size.width / 2 + CGFloat(cos(angle)) * scale * 0.95,
+                               y: size.height / 2 + CGFloat(sin(angle)) * scale * 0.7)
+            var icon = context.resolve(Image(systemName: symbol))
+            icon.shading = .color(.white)
+            context.draw(icon, in: CGRect(x: spot.x - 15, y: spot.y - 15, width: 30, height: 30))
+        }
         var glow = context
         glow.addFilter(.blur(radius: 26))
         glow.fill(Path(ellipseIn: CGRect(x: size.width / 2 - scale * 0.8, y: size.height / 2 - scale * 0.6,
                                          width: scale * 1.6, height: scale * 1.1)),
                   with: .color(color.opacity(0.22 + energy * 0.4)))
+
+        // Brațe scurte care se unduiesc mereu în jurul creierului.
+        for arm in 0..<8 {
+            let base = Double(arm) / 8 * 2 * .pi + 0.3
+            var previous = CGPoint(x: size.width / 2 + CGFloat(cos(base)) * scale * 0.7,
+                                   y: size.height / 2 + CGFloat(sin(base)) * scale * 0.5)
+            for step in 1...14 {
+                let part = Double(step) / 14
+                let angle = base + sin(time * 2 * speed + part * 4 + Double(arm)) * 0.35 * part
+                let reach = Double(scale) * (0.75 + part * (0.55 + energy * 0.3))
+                let next = CGPoint(x: size.width / 2 + CGFloat(cos(angle) * reach),
+                                   y: size.height / 2 + CGFloat(sin(angle) * reach * 0.8))
+                var piece = Path()
+                piece.move(to: previous)
+                piece.addLine(to: next)
+                context.stroke(piece, with: .color(color.opacity(0.75 - part * 0.45)),
+                               style: StrokeStyle(lineWidth: CGFloat(6 * (1 - part) + 1), lineCap: .round))
+                previous = next
+            }
+        }
 
         var links = Path()
         for edge in BrainShape.edges {
@@ -110,7 +142,7 @@ struct OrbView: View {
 }
 
 // Forma creierului (vedere din lateral): puncte fixe, calculate o singură dată.
-private enum BrainShape {
+enum BrainShape {
     static let nodes: [(x: Double, y: Double, z: Double)] = {
         var seed: UInt64 = 7
         func random() -> Double {
@@ -157,6 +189,47 @@ final class Orb {
     var onTap: (() -> Void)?
     private var panel: NSPanel?
     private var hideTask: Task<Void, Never>?
+    private let effects = EffectPlayer()
+    private let puller = WindowPuller()
+
+    // Particulele aduc aplicația: îi apucă fereastra și o trag pe ecran.
+    func bring(_ name: String) async {
+        guard let found = await puller.prepare(name) else {
+            travel(to: await AppLocator.point(for: name))
+            return
+        }
+        hideTask?.cancel()
+        if !isVisible { show(.thinking) }
+        // Apucăm din partea de jos a ecranului pe care stă fereastra.
+        let screen = NSScreen.screens.first { $0.frame.intersects(found.rect) }?.visibleFrame ?? found.rect
+        let grab = CGPoint(x: screen.midX, y: screen.minY + min(220, screen.height * 0.25))
+        let effect = Effect(kind: .travel, origin: center, target: grab, color: .cyan, window: found.rect)
+        effects.play(effect)
+        puller.pull(found.window, rect: found.rect, from: grab, start: effect.start)
+    }
+
+    var isVisible: Bool { panel?.isVisible == true }
+
+    // Centrul creierului pe ecran.
+    private var center: CGPoint {
+        guard let frame = panel?.frame else { return .zero }
+        return CGPoint(x: frame.midX, y: frame.minY + 110)
+    }
+
+    // Creierul se desface, zboară la punct și se întoarce.
+    func travel(to point: CGPoint, color: Color = .cyan) {
+        hideTask?.cancel()
+        if !isVisible { show(.thinking) } // altfel păstrăm starea curentă
+        effects.play(Effect(kind: .travel, origin: center, target: point, color: color))
+    }
+
+    func ripple(_ color: Color = .cyan) {
+        effects.play(Effect(kind: .ripple, origin: center, target: center, color: color))
+    }
+
+    func flash() {
+        effects.play(Effect(kind: .flash, origin: center, target: center, color: .white))
+    }
 
     func setLevel(_ value: Float) {
         guard panel?.isVisible == true else { return }
@@ -166,6 +239,7 @@ final class Orb {
     func show(_ state: OrbModel.State, caption: String = "") {
         hideTask?.cancel()
         model.failed = false
+        model.symbol = nil
         model.state = state
         model.caption = caption
         if panel == nil {

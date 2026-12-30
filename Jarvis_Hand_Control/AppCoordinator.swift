@@ -169,7 +169,7 @@ final class AppCoordinator: ObservableObject {
             Task { @MainActor in
                 guard let self else { return }
                 if command.isEmpty {
-                    self.orb.hide(after: 0.5)
+                    self.keepActive()
                 } else {
                     self.converse(command)
                 }
@@ -293,7 +293,11 @@ final class AppCoordinator: ObservableObject {
             Task { @MainActor in
                 guard let self else { return }
                 if self.conversing {
-                    self.converse(phrase)
+                    let single = ["exit", "goodbye", "mute", "pause", "play"]
+                    let words = phrase.lowercased().split(separator: " ")
+                    if words.count > 1 || words.contains(where: { single.contains(String($0)) }) {
+                        self.converse(phrase)
+                    }
                     return
                 }
                 self.thread.heard(phrase)
@@ -400,7 +404,7 @@ final class AppCoordinator: ObservableObject {
     private func wake(_ command: String) {
         thread.showIfUnseen()
         if command.isEmpty {
-            reply("Yes sir?", keepListening: true)
+            reply("Yes sir?")
         } else {
             converse(command)
         }
@@ -413,19 +417,27 @@ final class AppCoordinator: ObservableObject {
         orb.show(.thinking, caption: command)
         if q.contains("hand gesture") || q.contains("hand control") || q.contains("hand tracking") {
             startHands()
+            orb.travel(to: topCenter, color: .mint)
             reply("Hand control on.")
         } else if q.contains("eye tracking") || q.contains("eye control") {
             startEyes()
+            orb.travel(to: topCenter, color: .mint)
             reply("Eye tracking on.")
         } else if q.contains("head control") || q.contains("head tracking") {
             startHead()
+            orb.travel(to: topCenter, color: .mint)
             reply("Head control on.")
         } else if !handleAction(q) {
             let turn = conversation
             Task {
                 let text = await brain.answer(command)
                 guard turn == conversation else { return }
-                reply(text, keepListening: brain.needsCity)
+                reply(text)
+                // O iconiță pe măsura răspunsului.
+                let symbols = [("clear", "sun.max.fill"), ("cloudy", "cloud.sun.fill"), ("rainy", "cloud.rain.fill"),
+                               ("snowy", "snowflake"), ("foggy", "cloud.fog.fill"), ("stormy", "cloud.bolt.fill"),
+                               ("Timer set", "timer"), ("It is ", "clock.fill"), ("Today is", "calendar")]
+                orb.model.symbol = symbols.first { text.contains($0.0) }?.1
             }
         }
     }
@@ -439,55 +451,98 @@ final class AppCoordinator: ObservableObject {
         let rest = words.dropFirst().joined(separator: " ")
         let phrase = words.joined(separator: " ")
 
-        if ["exit", "stop", "goodbye"].contains(first) {
+        if ["exit", "stop", "goodbye", "bye"].contains(first) {
             goIdle()
-            reply("Goodbye.")
+            reply("Goodbye.", dismiss: true)
         } else if ["open", "launch", "start"].contains(first), !rest.isEmpty, !rest.contains("timer") {
-            reply(actions.openApp(named: rest) ? "Opening \(rest)." : "I couldn't find \(rest).")
-        } else if ["close", "quit"].contains(first), !rest.isEmpty {
-            if let name = AppFinder.quit(rest) {
-                reply("Closing \(name).")
+            if actions.openApp(named: rest) {
+                reply("Opening \(rest).")
+                Task { await orb.bring(rest) }
             } else {
-                reply("\(rest) is not running.")
+                reply("I couldn't find \(rest).")
+                orb.ripple(.red)
+            }
+        } else if ["close", "quit"].contains(first), !rest.isEmpty {
+            // Întâi zburăm la fereastră, apoi o închidem.
+            Task {
+                let point = await AppLocator.point(for: rest)
+                orb.travel(to: point, color: .pink)
+                try? await Task.sleep(nanoseconds: 1_300_000_000)
+                if let name = AppFinder.quit(rest) {
+                    reply("Closing \(name).")
+                } else {
+                    reply("\(rest) is not running.")
+                }
             }
         } else if first == "type", !rest.isEmpty {
             actions.typeText(rest)
-            orb.hide()
+            let mouse = NSEvent.mouseLocation
+            orb.travel(to: mouse, color: .mint)
+            keepActive()
         } else if first == "search" || first == "google" {
             var search = URLComponents(string: "https://www.google.com/search")!
             search.queryItems = [URLQueryItem(name: "q", value: rest)]
             if let url = search.url { NSWorkspace.shared.open(url) }
             reply("Here is what I found.")
+            Task { orb.travel(to: await AppLocator.point(for: "safari"), color: .blue) }
         } else if phrase.contains("volume up") || phrase.contains("louder") {
             for _ in 0..<3 { actions.changeVolume(up: true) }
             reply("Louder.")
+            orb.model.symbol = "speaker.wave.3.fill"
+            orb.ripple(.mint)
         } else if phrase.contains("volume down") || phrase.contains("quieter") {
             for _ in 0..<3 { actions.changeVolume(up: false) }
             reply("Quieter.")
+            orb.model.symbol = "speaker.wave.1.fill"
+            orb.ripple(.blue)
         } else if first == "mute" || first == "unmute" {
             actions.mediaKey(7)
-            orb.hide()
+            keepActive()
+            orb.model.symbol = "speaker.slash.fill"
+            orb.ripple(.purple)
         } else if ["play", "pause", "resume"].contains(first), words.count < 3 {
             actions.mediaKey(16)
-            orb.hide()
+            keepActive()
+            orb.model.symbol = "playpause.fill"
+            orb.ripple()
         } else if phrase.contains("screenshot") {
             actions.shortcut(20, [.maskCommand, .maskShift])
             reply("Done.")
+            Task {
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                orb.flash() // după captură, ca să nu apară în ea
+            }
         } else {
             return false
         }
         return true
     }
 
-    private func reply(_ text: String, keepListening: Bool = false) {
+    private var topCenter: CGPoint {
+        let frame = NSScreen.main?.visibleFrame ?? .zero
+        return CGPoint(x: frame.midX, y: frame.maxY - 30)
+    }
+
+    // Jarvis rămâne pe ecran; 20 de secunde mai ascultă și fără „Hey Jarvis”.
+    private func keepActive(caption: String = "") {
+        conversation += 1
+        let turn = conversation
+        conversing = true
+        orb.show(.listening, caption: caption)
+        Task {
+            try? await Task.sleep(nanoseconds: 20_000_000_000)
+            guard turn == self.conversation, self.conversing else { return }
+            self.conversing = false
+            self.orb.show(.listening, caption: "Say “Hey Jarvis”")
+        }
+    }
+
+    private func reply(_ text: String, dismiss: Bool = false) {
         conversation += 1
         let turn = conversation
         conversing = false
         orb.show(.speaking, caption: text)
         orb.model.failed = text.hasPrefix("I couldn't") || text.hasPrefix("Sorry") || text.contains("is not running")
-        // Timpul minim pe ecran, după lungimea răspunsului.
-        let readTime = max(7, Double(text.split(separator: " ").count) * 0.45 + 4)
-        let shownAt = Date()
         listener.pause()
 
         var finished = false
@@ -495,23 +550,17 @@ final class AppCoordinator: ObservableObject {
             guard let self, !finished, turn == self.conversation else { return }
             finished = true
             self.listener.resume()
-            guard keepListening else {
-                self.orb.hide(after: max(4, readTime - Date().timeIntervalSince(shownAt)))
-                return
-            }
-            self.conversing = true
-            self.orb.show(.listening, caption: text)
-            Task {
-                try? await Task.sleep(nanoseconds: 10_000_000_000)
-                guard turn == self.conversation, self.conversing else { return }
-                self.conversing = false
-                self.orb.hide()
+            if dismiss {
+                self.orb.hide(after: 2)
+            } else {
+                self.keepActive(caption: text)
             }
         }
         voice.speak(text, then: done)
         // Siguranță: dacă sinteza vocală nu anunță sfârșitul, repornim microfonul oricum.
+        let longest = Double(text.split(separator: " ").count) * 0.45 + 8
         Task {
-            try? await Task.sleep(nanoseconds: UInt64((readTime + 6) * 1_000_000_000))
+            try? await Task.sleep(nanoseconds: UInt64(longest * 1_000_000_000))
             done()
         }
     }
