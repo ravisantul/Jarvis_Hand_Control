@@ -32,7 +32,7 @@ enum Magnet {
         "AXTextField", "AXComboBox", "AXSlider", "AXDisclosureTriangle", "AXIncrementor"
     ]
 
-    static func point(near p: CGPoint, radius: CGFloat = 45) -> CGPoint {
+    static func point(near p: CGPoint, radius: CGFloat = 22) -> CGPoint {
         let system = AXUIElementCreateSystemWide()
         AXUIElementSetMessagingTimeout(system, 0.03)
         let half = radius / 2

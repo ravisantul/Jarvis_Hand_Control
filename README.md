@@ -163,7 +163,7 @@ Commands are in English. Romanian can be selected from the panel for the core co
 
 ## 🎯 Calibration
 
-- **Eyes:** follow the red dot on every monitor. Round one uses shrinking points and diagonal sweeps with your head still; round two uses horizontal and vertical sweeps with natural head movement. Center, edge and corner accuracy is then checked (about two minutes per monitor). Each calibration is combined with earlier ones, and the previous model is kept if it scores better on the check points.
+- **Eyes:** follow the red dot on every monitor. Nine shrinking points and a continuous path are followed by a five-point check (about 40 seconds per monitor). Each calibration is combined with earlier ones, and the previous model is kept if it scores better on the check points.
 - **Hands:** hand area and gesture thresholds are averaged with earlier values. Trained gesture samples accumulate.
 - **Head:** no calibration needed.
 

@@ -132,16 +132,6 @@ final class HandCamera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, 
         session.addInput(input)
         session.addOutput(output)
 
-        // 60 de cadre pe secundă, dacă această cameră poate.
-        if let format = device.formats.first(where: { format in
-            let size = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
-            return size.width == 640 && size.height == 480
-                && format.videoSupportedFrameRateRanges.contains { $0.maxFrameRate >= 60 }
-        }), (try? device.lockForConfiguration()) != nil {
-            device.activeFormat = format
-            device.activeVideoMinFrameDuration = CMTime(value: 1, timescale: 60)
-            device.unlockForConfiguration()
-        }
         isConfigured = true
     }
 
@@ -231,12 +221,12 @@ final class HandCamera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, 
                     _ pipName: VNHumanHandPoseObservation.JointName) -> Bool {
             guard let tip = p(tipName, min: 0.15) else { return false }
             let reach = distance(tip, wrist)
-            if reach < size * curlLimit {
-                curled += 1
-                return false
+            // Întâi verificăm dacă degetul e întins (și când e îndreptat puțin spre cameră).
+            if let pip = p(pipName, min: 0.15), reach > distance(pip, wrist) * 1.15, reach > size * 1.15 {
+                return true
             }
-            guard let pip = p(pipName, min: 0.15) else { return false }
-            return reach > distance(pip, wrist) * 1.15
+            if reach < size * curlLimit { curled += 1 }
+            return false
         }
         let index = finger(.indexTip, .indexPIP)
         let middle = finger(.middleTip, .middlePIP)

@@ -184,6 +184,7 @@ final class GestureController {
     }
 
     private var usingTwoHands = false
+    private var twoFrames = 0
     private var singleFrames = 0
     private var resizeFrames = 0
     private var resizeBreaks = 0
@@ -208,6 +209,13 @@ final class GestureController {
         calibrationPoints = []
         calibrationEnd = Date().addingTimeInterval(8)
         onStatus?("Calibrare: mișcă mâna în toate colțurile zonei comode (8 secunde)")
+    }
+
+    func endSession() {
+        paused = false
+        drawEnd = nil
+        cornerStart = nil
+        reset()
     }
 
     func reset() {
@@ -252,9 +260,16 @@ final class GestureController {
             if Date() > end { finishCalibration() }
             return
         }
+        var hands = hands
         if hands.count >= 2 {
-            if !paused { handleTwo(left: hands[0], right: hands[1]) }
-            return
+            twoFrames += 1
+            if usingTwoHands || twoFrames > 6 {
+                if !paused { handleTwo(left: hands[0], right: hands[1]) }
+                return
+            }
+            hands = [hands[1]] // până atunci, doar mâna dreaptă
+        } else {
+            twoFrames = 0
         }
         if usingTwoHands, !hands.isEmpty {
             singleFrames += 1
@@ -358,6 +373,8 @@ final class GestureController {
             return
         }
         otherFrames = 0
+        // Ținut mai mult de 0,8 s nu mai e click, iar cursorul se mișcă din nou.
+        if let since = pressedSince, Date().timeIntervalSince(since) > 0.8 { pressedSince = nil }
         guard let thumb = pose.thumb else { return }
         if thumb > 0.68 {
             if let since = pressedSince, Date().timeIntervalSince(since) < 1 {

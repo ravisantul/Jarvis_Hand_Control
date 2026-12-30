@@ -6,11 +6,14 @@ import Speech
 final class WakeWordListener: @unchecked Sendable {
     var onWakeWord: ((String) -> Void)? // ce ai spus după „Hey Jarvis”
     var onWakeHeard: (() -> Void)?
+    var onAck: (() -> Void)? // ai spus doar „Hey Jarvis”
+    var onLevel: ((Float) -> Void)? // volumul microfonului, pentru animație
     var onStopWord: (() -> Void)?
     var onExitWord: (() -> Void)?
     var onPhrase: ((String, String) -> Void)?
     var onHeard: ((String) -> Void)?
     private var silence: DispatchWorkItem?
+    private var wakeText: String? // comanda de după „Hey Jarvis”
     private var isPaused = false
     private var observer: NSObjectProtocol?
 
@@ -110,7 +113,7 @@ final class WakeWordListener: @unchecked Sendable {
 
         let request = SFSpeechAudioBufferRecognitionRequest()
         request.shouldReportPartialResults = true
-        request.contextualStrings = ["Hey Jarvis", "Stop Jarvis", "Exit", "help", "note", "remember", "quick check", "save profile", "comfort zone", "calibrate gestures",
+        request.contextualStrings = AppFinder.all().prefix(70).map { "Open " + $0.url.deletingPathExtension().lastPathComponent } + ["Hey Jarvis", "Stop Jarvis", "Exit", "help", "note", "remember", "quick check", "save profile", "comfort zone", "calibrate gestures",
                                      "privacy", "save layout", "restore layout", "where was I", 
                                      "quiet mode", "draw", "media pause",
                                      "head control", "eye tracking", "hand gestures", "Open", "Type", "Calibrate"]
@@ -121,6 +124,12 @@ final class WakeWordListener: @unchecked Sendable {
 
         input.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
             request.append(buffer)
+            if let samples = buffer.floatChannelData?[0], buffer.frameLength > 0 {
+                var sum: Float = 0
+                for i in 0..<Int(buffer.frameLength) { sum += samples[i] * samples[i] }
+                let level = min(1, sqrt(sum / Float(buffer.frameLength)) * 12)
+                DispatchQueue.main.async { self.onLevel?(level) }
+            }
         }
 
         engine.prepare()
@@ -133,7 +142,7 @@ final class WakeWordListener: @unchecked Sendable {
         }
 
         // Sesiunile lungi pot amuți, așa că le reînnoim periodic.
-        restart(after: 55, ifStill: current)
+        refresh(ifStill: current)
 
         task = recognizer.recognitionTask(with: request) { result, error in
             let spoken = result?.bestTranscription.formattedString ?? ""
@@ -157,19 +166,39 @@ final class WakeWordListener: @unchecked Sendable {
                 } else if !isPhrase, text.contains("stop jarvis") {
                     self.onStopWord?()
                     self.beginSession()
-                } else if text.contains("hey jarvis") || text.contains("hi jarvis") {
-                    self.onWakeHeard?()
-                    // Așteptăm să termini fraza, ca să luăm și întrebarea.
+                } else if self.wakeText != nil
+                            || ["jarvis", "jervis", "jarvi", "hey travis"].contains(where: { text.contains($0) }) {
+                    let first = self.wakeText == nil
+                    if first { self.onWakeHeard?() }
+                    let parts = spoken.split(separator: " ")
+                    var rest = spoken
+                    if let index = parts.lastIndex(where: { part in
+                        ["jarvis", "jervis", "jarvi", "travis"].contains { part.lowercased().contains($0) }
+                    }) {
+                        rest = parts[(index + 1)...].joined(separator: " ")
+                    }
+                    // Microfonul rămâne deschis cât Jarvis spune „Yes sir”, deci îl scoatem din comandă.
+                    for echo in ["yes, sir", "yes sir"] {
+                        rest = rest.replacingOccurrences(of: echo, with: "", options: .caseInsensitive)
+                    }
+                    rest = rest.trimmingCharacters(in: CharacterSet.whitespaces.union(.punctuationCharacters))
+                    if !rest.isEmpty || first { self.wakeText = rest }
+
+                    if first {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                            if current == self.generation, self.wakeText?.isEmpty == true { self.onAck?() }
+                        }
+                    }
                     let work = DispatchWorkItem {
                         guard current == self.generation else { return }
-                        let parts = spoken.split(separator: " ")
-                        let index = parts.lastIndex { $0.lowercased().contains("jarvis") }
-                        let rest = index.map { parts[($0 + 1)...].joined(separator: " ") } ?? ""
-                        self.onWakeWord?(rest)
+                        self.onWakeWord?(self.wakeText ?? "")
                         self.beginSession()
                     }
                     self.silence = work
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.3, execute: work)
+                    // Fără comandă încă: așteptăm 7 secunde. Cu comandă: o pauză scurtă.
+                    let waiting = self.wakeText?.isEmpty == true
+                    let delay = failure != nil || finished ? 0 : (waiting ? 7 : 1.0)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
                 } else if failure != nil {
                     print("Recunoaștere vocală: \(failure ?? "")")
                     self.restart(after: 1, ifStill: current)
@@ -199,12 +228,24 @@ final class WakeWordListener: @unchecked Sendable {
     private func endSession() {
         generation += 1
         silence?.cancel()
+        wakeText = nil
         engine.stop()
         engine.inputNode.removeTap(onBus: 0)
         request?.endAudio()
         task?.cancel()
         request = nil
         task = nil
+    }
+
+    private func refresh(ifStill expected: Int) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 55) {
+            guard expected == self.generation else { return }
+            if self.wakeText == nil {
+                self.beginSession()
+            } else {
+                self.refresh(ifStill: expected)
+            }
+        }
     }
 
     private func restart(after seconds: Double, ifStill expected: Int) {

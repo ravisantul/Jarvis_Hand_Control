@@ -51,7 +51,7 @@ final class SystemController {
     private let mover = WindowMover()
     static var precision = false
     var smoothing = 0.022 // secunde; mai mare = mai lin
-    var magnetRadius: CGFloat = 45
+    var magnetRadius: CGFloat = 16
     private var velocity = CGPoint.zero
     private let magnetQueue = DispatchQueue(label: "Jarvis.Magnet", qos: .userInteractive)
     private var magnetBusy = false
@@ -164,6 +164,11 @@ final class SystemController {
     // Cursorul se mișcă de 120 de ori pe secundă, între cadrele camerei.
     func moveCursor(to point: CGPoint) {
         startTimer()
+        // Dacă ai mișcat mouse-ul fizic între timp, pornim de unde e acum.
+        if hypot(velocity.x, velocity.y) < 5, let mouse = CGEvent(source: nil)?.location,
+           hypot(mouse.x - cursor.x, mouse.y - cursor.y) > 30 {
+            cursor = mouse
+        }
         // Modul de precizie: mișcarea este redusă la un sfert.
         guard Self.precision else {
             precisionAnchor = nil
@@ -476,19 +481,10 @@ final class SystemController {
     }
 
     func openApp(named name: String) -> Bool {
-        func key(_ text: String) -> String { text.lowercased().filter { $0.isLetter || $0.isNumber } }
-        let wanted = key(name)
-        guard !wanted.isEmpty else { return false }
-        let folders = ["/Applications", "/System/Applications", "/System/Applications/Utilities"]
-        let apps = folders.flatMap { folder in
-            ((try? FileManager.default.contentsOfDirectory(atPath: folder)) ?? [])
-                .filter { $0.hasSuffix(".app") }
-                .map { URL(fileURLWithPath: folder).appendingPathComponent($0) }
-        }
-        func title(_ url: URL) -> String { key(url.deletingPathExtension().lastPathComponent) }
-        guard let url = apps.first(where: { title($0) == wanted })
-                ?? apps.first(where: { title($0).contains(wanted) }) else { return false }
-        NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration())
+        guard let url = AppFinder.find(name) else { return false }
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.activates = true
+        NSWorkspace.shared.openApplication(at: url, configuration: configuration)
         return true
     }
 

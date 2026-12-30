@@ -4,6 +4,7 @@ import AVFoundation
 import CoreMedia
 import CoreVideo
 import Vision
+import Accelerate
 
 struct GazeSample: Sendable {
     /// Imaginea normalizată a ambilor ochi plus poziția și orientarea capului.
@@ -105,7 +106,7 @@ final class EyeCamera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @
         }
 
         func measure(_ eye: VNFaceLandmarkRegion2D, _ pupil: VNFaceLandmarkRegion2D)
-            -> (patch: [Double], x: Double, y: Double, open: Double)? {
+            -> (patch: [Double], x: Double, y: Double, open: Double, irisX: Double, irisY: Double)? {
             let outline = eye.normalizedPoints.map(pixels)
             guard let center = pupil.normalizedPoints.first.map(pixels),
                   let a = outline.min(by: { $0.x < $1.x }),
@@ -137,8 +138,51 @@ final class EyeCamera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @
             func across(_ p: CGPoint) -> Double { (Double(p.y) - midY) * ux - (Double(p.x) - midX) * uy }
             let heights = outline.map(across)
             let along = (Double(center.x) - midX) * ux + (Double(center.y) - midY) * uy
+
+            // Irisul: centrul de greutate al pixelilor întunecați din interiorul ochiului.
+            let polygon = outline.map { p -> (x: Double, y: Double) in
+                ((Double(p.x) - midX) * ux + (Double(p.y) - midY) * uy, across(p))
+            }
+            func isInside(_ x: Double, _ y: Double) -> Bool {
+                var result = false
+                var j = polygon.count - 1
+                for i in polygon.indices {
+                    let a = polygon[i], b = polygon[j]
+                    if (a.y > y) != (b.y > y), x < (b.x - a.x) * (y - a.y) / (b.y - a.y) + a.x {
+                        result.toggle()
+                    }
+                    j = i
+                }
+                return result
+            }
+            var pixelsInside: [(x: Double, y: Double, v: Double)] = []
+            for row in 0..<28 {
+                for column in 0..<48 {
+                    let x = (Double(column) / 47 - 0.5) * length
+                    let y = (Double(row) / 27 - 0.5) * length * 0.55
+                    if isInside(x, y) {
+                        pixelsInside.append((x, y, value(midX + x * ux - y * uy, midY + x * uy + y * ux)))
+                    }
+                }
+            }
+            var irisX = along, irisY = across(center)
+            if pixelsInside.count > 40 {
+                let threshold = pixelsInside.map(\.v).sorted()[pixelsInside.count * 3 / 10]
+                var sum = 0.0, sx = 0.0, sy = 0.0
+                for pixel in pixelsInside where pixel.v < threshold {
+                    let weight = (threshold - pixel.v) * (threshold - pixel.v)
+                    sum += weight
+                    sx += weight * pixel.x
+                    sy += weight * pixel.y
+                }
+                if sum > 0 {
+                    irisX = sx / sum
+                    irisY = sy / sum
+                }
+            }
             return (patch.map { ($0 - mean) / deviation }, along / length, across(center) / length,
-                    ((heights.max() ?? 0) - (heights.min() ?? 0)) / length)
+                    ((heights.max() ?? 0) - (heights.min() ?? 0)) / length,
+                    irisX / length, irisY / length)
         }
         guard let left = measure(leftEye, leftPupil), let right = measure(rightEye, rightPupil) else { return }
 
@@ -154,13 +198,13 @@ final class EyeCamera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @
         let toCommon = 1280 / CGFloat(width)
         let nose = CGPoint(x: nosePoints.map(\.x).reduce(0, +) / CGFloat(nosePoints.count) * toCommon,
                            y: nosePoints.map(\.y).reduce(0, +) / CGFloat(nosePoints.count) * toCommon)
-        onSample?(GazeSample(features: left.patch + right.patch + head,
+        onSample?(GazeSample(features: left.patch + right.patch + head + [left.irisX, left.irisY, right.irisX, right.irisY],
                              openness: (left.open + right.open) / 2, nose: nose))
     }
 }
 
 // Regresie „ridge”: păstrăm doar sumele, deci un click nou se adaugă instant.
-private struct GazeModel: Codable, Sendable {
+private struct LinearModel: Codable, Sendable {
     var mean: [Double]
     var scale: [Double]
     var xtx: [[Double]]
@@ -169,34 +213,46 @@ private struct GazeModel: Codable, Sendable {
     var wx: [Double] = []
     var wy: [Double] = []
     var lambda = 30.0
-    var openness = 0.3
-    var error = 120.0
-    var layout = ""
-    var bias: [[Double]] = [] // corecții locale: x, y, dx, dy
 
-    init(training: [(features: [Double], point: CGPoint)]) {
-        let n = Double(training.count)
-        let count = training[0].features.count
+    init(inputs: [[Double]], points: [CGPoint]) {
+        let n = inputs.count
+        let count = inputs[0].count
+        let m = count + 1
         var mean = [Double](repeating: 0, count: count)
-        for item in training { for i in 0..<count { mean[i] += item.features[i] / n } }
+        for row in inputs { for i in 0..<count { mean[i] += row[i] / Double(n) } }
         var scale = [Double](repeating: 0, count: count)
-        for item in training { for i in 0..<count { scale[i] += pow(item.features[i] - mean[i], 2) / n } }
+        for row in inputs { for i in 0..<count { scale[i] += (row[i] - mean[i]) * (row[i] - mean[i]) / Double(n) } }
+        scale = scale.map { max(sqrt($0), 0.001) }
         self.mean = mean
-        self.scale = scale.map { max(sqrt($0), 0.001) }
-        xtx = [[Double]](repeating: [Double](repeating: 0, count: count + 1), count: count + 1)
-        xtX = [Double](repeating: 0, count: count + 1)
-        xtY = xtX
-        for item in training { add(item.features, item.point) }
+        self.scale = scale
+
+        // Matricele se înmulțesc cu Accelerate: de zeci de ori mai rapid decât în bucle.
+        var x = [Double](repeating: 1, count: n * m)
+        var y = [Double](repeating: 0, count: n * 2)
+        for (r, row) in inputs.enumerated() {
+            for i in 0..<count { x[r * m + i + 1] = (row[i] - mean[i]) / scale[i] }
+            y[r * 2] = Double(points[r].x)
+            y[r * 2 + 1] = Double(points[r].y)
+        }
+        var transposed = [Double](repeating: 0, count: n * m)
+        vDSP_mtransD(x, 1, &transposed, 1, vDSP_Length(m), vDSP_Length(n))
+        var product = [Double](repeating: 0, count: m * m)
+        vDSP_mmulD(transposed, 1, x, 1, &product, 1, vDSP_Length(m), vDSP_Length(m), vDSP_Length(n))
+        var targets = [Double](repeating: 0, count: m * 2)
+        vDSP_mmulD(transposed, 1, y, 1, &targets, 1, vDSP_Length(m), 2, vDSP_Length(n))
+        xtx = (0..<m).map { i in Array(product[(i * m)..<((i + 1) * m)]) }
+        xtX = (0..<m).map { targets[$0 * 2] }
+        xtY = (0..<m).map { targets[$0 * 2 + 1] }
     }
 
-    func row(_ features: [Double]) -> [Double] {
+    private func row(_ input: [Double]) -> [Double] {
         var result = [1.0]
-        for i in features.indices { result.append((features[i] - mean[i]) / scale[i]) }
+        for i in input.indices { result.append((input[i] - mean[i]) / scale[i]) }
         return result
     }
 
-    mutating func add(_ features: [Double], _ point: CGPoint, weight: Double = 1) {
-        let r = row(features)
+    mutating func add(_ input: [Double], _ point: CGPoint, weight: Double) {
+        let r = row(input)
         for i in r.indices {
             let value = r[i] * weight
             xtX[i] += value * Double(point.x)
@@ -238,14 +294,74 @@ private struct GazeModel: Codable, Sendable {
         }
     }
 
-    func raw(_ features: [Double]) -> CGPoint {
-        let r = row(features)
+    func predict(_ input: [Double]) -> CGPoint {
+        let r = row(input)
         var x = 0.0, y = 0.0
         for i in r.indices {
             x += r[i] * wx[i]
             y += r[i] * wy[i]
         }
         return CGPoint(x: x, y: y)
+    }
+}
+
+// Două modele combinate: unul pe imaginea ochilor, unul pe iris și poziția capului.
+private struct GazeModel: Codable, Sendable {
+    static let imageCount = 203 // primele valori: imaginea ochilor și capul
+    static let fullCount = 207  // plus poziția irisului
+
+    var image: LinearModel
+    var geometry: LinearModel?
+    var blend = 0.0 // cât contează modelul geometric
+    var count: Int
+    var openness = 0.3
+    var error = 120.0
+    var layout = ""
+    var bias: [[Double]] = [] // corecții locale: x, y, dx, dy
+
+    static func imageInput(_ f: [Double]) -> [Double] { Array(f.prefix(imageCount)) }
+
+    // Iris, orientarea și poziția capului, plus câteva produse între ele.
+    static func geometryInput(_ f: [Double]) -> [Double] {
+        let iris = Array(f[imageCount..<fullCount])
+        let head = Array(f[192..<200])
+        let x = (iris[0] + iris[2]) / 2, y = (iris[1] + iris[3]) / 2
+        let yaw = head[0], pitch = head[1]
+        return iris + head + [f[200], x * x, y * y, x * y, x * yaw, y * pitch, yaw * yaw, pitch * pitch]
+    }
+
+    init(training: [(features: [Double], point: CGPoint)]) {
+        image = LinearModel(inputs: training.map { Self.imageInput($0.features) },
+                            points: training.map(\.point))
+        // Exemplele vechi nu au irisul, deci al doilea model le folosește doar pe cele noi.
+        let detailed = training.filter { $0.features.count == Self.fullCount }
+        if detailed.count > 60 {
+            var model = LinearModel(inputs: detailed.map { Self.geometryInput($0.features) },
+                                    points: detailed.map(\.point))
+            model.lambda = 3
+            geometry = model
+        }
+        count = training.last?.features.count ?? Self.fullCount
+    }
+
+    mutating func add(_ features: [Double], _ point: CGPoint, weight: Double = 1) {
+        image.add(Self.imageInput(features), point, weight: weight)
+        if features.count == Self.fullCount {
+            geometry?.add(Self.geometryInput(features), point, weight: weight)
+        }
+    }
+
+    mutating func solve() {
+        image.solve()
+        geometry?.solve()
+    }
+
+    func raw(_ features: [Double]) -> CGPoint {
+        let a = image.predict(Self.imageInput(features))
+        guard blend > 0, let geometry, features.count == Self.fullCount else { return a }
+        let b = geometry.predict(Self.geometryInput(features))
+        let w = CGFloat(blend)
+        return CGPoint(x: a.x + (b.x - a.x) * w, y: a.y + (b.y - a.y) * w)
     }
 
     // Predicția plus corecția învățată din clickurile din aceeași zonă.
@@ -271,14 +387,10 @@ private struct GazeModel: Codable, Sendable {
     static var folder: URL { VoiceCommand.fileURL.deletingLastPathComponent() }
 
     static func load(layout: String) -> GazeModel? {
-        for file in [url("eye", layout: layout), folder.appendingPathComponent("eye2.json")] {
-            if let data = try? Data(contentsOf: file),
-               let model = try? JSONDecoder().decode(GazeModel.self, from: data),
-               model.layout == layout {
-                return model
-            }
-        }
-        return nil
+        guard let data = try? Data(contentsOf: url("eye-v2", layout: layout)),
+              let model = try? JSONDecoder().decode(GazeModel.self, from: data),
+              model.layout == layout else { return nil }
+        return model
     }
 
     // Eroarea pe punctele de verificare de azi.
@@ -376,10 +488,10 @@ final class EyeController {
         }
         let n = features.count
         func distance(_ item: GazeModel) -> Double {
-            (n - 8..<n - 5).reduce(0) { $0 + abs(item.mean[$1] - features[$1]) }
+            (195..<198).reduce(0) { $0 + abs(item.image.mean[$1] - features[$1]) }
         }
         guard let current = model,
-              let best = profiles.filter({ $0.layout == layout && $0.mean.count == n })
+              let best = profiles.filter({ $0.layout == layout && $0.count == n })
                 .min(by: { distance($0) < distance($1) }),
               distance(best) < distance(current) * 0.7 else { return }
         model = best
@@ -449,66 +561,43 @@ final class EyeController {
         quick = false
         segments = []
         for screen in screens {
-            func point(_ u: CGFloat, _ v: CGFloat, test: Int? = nil) -> Segment {
+            func point(_ u: CGFloat, _ v: CGFloat) -> Segment {
                 let p = CGPoint(x: u, y: v)
-                return Segment(screen: screen, from: p, to: p, duration: 2.3, settle: 1, test: test)
+                return Segment(screen: screen, from: p, to: p, duration: 1.5, settle: 0.7)
             }
             func sweep(_ a: (CGFloat, CGFloat), _ b: (CGFloat, CGFloat)) -> Segment {
-                // Sensul este ales la întâmplare.
-                let ends = [CGPoint(x: a.0, y: a.1), CGPoint(x: b.0, y: b.1)].shuffled()
-                return Segment(screen: screen, from: ends[0], to: ends[1], duration: 5.5, settle: 0.8)
+                Segment(screen: screen, from: CGPoint(x: a.0, y: a.1), to: CGPoint(x: b.0, y: b.1),
+                        duration: 3.6, settle: 0.4)
             }
-            // Introducerea unei runde lasă timp pentru citit.
-            func intro(_ segment: Segment, _ text: String) -> Segment {
-                var first = segment
-                first.note = text
-                first.duration += 2.5
-                first.settle += 2.5
-                return first
-            }
-
-            // Runda 1: capul nemișcat. 9 puncte de grilă + 4 intermediare, apoi diagonale.
-            let edge: [CGFloat] = [0.04, 0.5, 0.96]
-            var still = edge.flatMap { v in edge.map { u in point(u, v) } }
-            still += [point(0.27, 0.27), point(0.73, 0.27), point(0.27, 0.73), point(0.73, 0.73)]
-            still.shuffle()
-            still[0] = intro(still[0], "Runda 1: ține capul nemișcat, mișcă doar ochii")
-            segments += still
-            segments += [sweep((0.04, 0.04), (0.96, 0.96)), sweep((0.96, 0.04), (0.04, 0.96))]
-
-            // Runda 2: capul urmează natural punctul. Orizontal și vertical.
-            var moving = [CGFloat(0.06), 0.5, 0.94].map { sweep((0.04, $0), (0.96, $0)) }
-            moving += [CGFloat(0.06), 0.5, 0.94].map { sweep(($0, 0.04), ($0, 0.96)) }
-            moving.shuffle()
-            moving[0] = intro(moving[0], "Runda 2: întoarce natural capul după punct")
-            segments += moving
-            segments += [point(0.04, 0.04), point(0.96, 0.04), point(0.96, 0.96), point(0.04, 0.96)].shuffled()
+            // 9 puncte în ordine aleatorie, apoi un traseu continuu în toate direcțiile.
+            let edge: [CGFloat] = [0.05, 0.5, 0.95]
+            var points = edge.flatMap { v in edge.map { u in point(u, v) } }.shuffled()
+            points[0].note = "Privește punctul roșu"
+            points[0].duration += 1.5
+            points[0].settle += 1.5
+            segments += points
+            segments += [sweep((0.04, 0.04), (0.96, 0.27)), sweep((0.96, 0.27), (0.04, 0.73)),
+                         sweep((0.04, 0.73), (0.96, 0.96)), sweep((0.96, 0.96), (0.73, 0.04)),
+                         sweep((0.73, 0.04), (0.27, 0.96)), sweep((0.27, 0.96), (0.04, 0.04))]
         }
 
-        // Verificare separată: centru, margini și colțuri, în ordine aleatorie.
-        let checks: [(CGFloat, CGFloat)] = [(0.5, 0.5), (0.35, 0.65), (0.65, 0.35),
-                                            (0.5, 0.07), (0.5, 0.93), (0.07, 0.5), (0.93, 0.5),
-                                            (0.1, 0.1), (0.9, 0.9)]
+        // Verificare: centru și cele patru colțuri.
+        let checks: [(CGFloat, CGFloat)] = [(0.5, 0.5), (0.15, 0.15), (0.85, 0.15), (0.85, 0.85), (0.15, 0.85)]
         var id = 0
         for screen in screens {
-            var list: [Segment] = []
-            for (u, v) in checks.shuffled() {
+            for (u, v) in checks {
                 let p = CGPoint(x: u, y: v)
-                list.append(Segment(screen: screen, from: p, to: p, duration: 2.3, settle: 1, test: id))
+                segments.append(Segment(screen: screen, from: p, to: p, duration: 1.5, settle: 0.7, test: id))
                 id += 1
             }
-            list[0].note = "Verificare: privește ca de obicei"
-            list[0].duration += 2
-            list[0].settle += 2
-            segments += list
         }
         training = []
         tests = []
         openness = []
         model = nil
         loupe.hide()
-        segmentStart = Date().addingTimeInterval(2)
-        onStatus?("Calibrare: privește centrul punctului roșu")
+        segmentStart = Date().addingTimeInterval(1)
+        onStatus?("Calibrare: urmărește punctul, mișcând natural și capul")
         showDot(at: segments[0].from, on: segments[0].screen)
     }
 
@@ -594,7 +683,7 @@ final class EyeController {
         if let shown, hypot(target.x - shown.x, target.y - shown.y) < 22 { return }
         shown = target
         system.smoothing = 0.07
-        system.magnetRadius = 75
+        system.magnetRadius = 45
         system.moveCursor(to: target)
     }
 
@@ -660,7 +749,7 @@ final class EyeController {
 
     private func save() {
         guard let model else { return }
-        let url = GazeModel.url("eye", layout: model.layout)
+        let url = GazeModel.url("eye-v2", layout: model.layout)
         DispatchQueue.global(qos: .utility).async {
             try? JSONEncoder().encode(model).write(to: url)
         }
@@ -711,7 +800,7 @@ final class EyeController {
 
     private func finish() {
         dot?.orderOut(nil)
-        guard training.count > 200, !tests.isEmpty else {
+        guard training.count > 120, !tests.isEmpty else {
             onStatus?("Prea puține date. Verifică lumina și spune „Calibrate” din nou.")
             return
         }
@@ -743,8 +832,8 @@ final class EyeController {
     nonisolated private static func outerTests(
         _ tests: [(features: [Double], point: CGPoint, id: Int)]
     ) -> [(features: [Double], point: CGPoint, id: Int)] {
-        // Fiecare monitor are 9 puncte, cu id-uri consecutive.
-        let screens = Dictionary(grouping: tests, by: { $0.id / 9 })
+        // Fiecare monitor are 5 puncte, cu id-uri consecutive.
+        let screens = Dictionary(grouping: tests, by: { $0.id / 5 })
         return screens.values.flatMap { group -> [(features: [Double], point: CGPoint, id: Int)] in
             let xs = group.map(\.point.x), ys = group.map(\.point.y)
             let width = xs.max()! - xs.min()!, height = ys.max()! - ys.min()!
@@ -763,7 +852,7 @@ final class EyeController {
         _ layout: String
     ) -> (model: GazeModel, before: Double?, edges: Double) {
         let count = today[0].features.count
-        let history = GazeExample.load(layout: layout).filter { $0.f.count == count }
+        let history = GazeExample.load(layout: layout).filter { $0.f.count >= GazeModel.imageCount }
         var best = build(today, tests)
         if !history.isEmpty {
             // Datele de azi contează dublu.
@@ -773,7 +862,7 @@ final class EyeController {
         }
         var before: Double?
         var keptOld = false
-        if var old, old.mean.count == count {
+        if var old, old.count == count {
             let error = old.score(tests)
             before = error
             if error < best.error {
@@ -800,24 +889,33 @@ final class EyeController {
         _ tests: [(features: [Double], point: CGPoint, id: Int)]
     ) -> GazeModel {
         var result = GazeModel(training: training)
+        // Alegem netezimea fiecărui model și cât contează fiecare, după punctele de verificare.
         var best = (error: Double.infinity, lambda: 100.0)
         for lambda in [10.0, 30, 100, 300, 1000] {
-            result.lambda = lambda
-            result.solve()
-            var errors: [Double] = []
-            for group in Dictionary(grouping: tests, by: \.id).values {
-                let guesses = group.map { result.raw($0.features) }
-                let n = CGFloat(guesses.count)
-                let x = guesses.map(\.x).reduce(0, +) / n
-                let y = guesses.map(\.y).reduce(0, +) / n
-                errors.append(Double(hypot(x - group[0].point.x, y - group[0].point.y)))
-            }
-            let median = errors.sorted()[errors.count / 2]
-            if median < best.error { best = (median, lambda) }
+            result.image.lambda = lambda
+            result.image.solve()
+            let error = result.score(tests)
+            if error < best.error { best = (error, lambda) }
         }
-        result.lambda = best.lambda
-        result.solve()
-        result.error = best.error
+        result.image.lambda = best.lambda
+        result.image.solve()
+
+        var mix = (error: best.error, lambda: 3.0, blend: 0.0)
+        if result.geometry != nil {
+            for lambda in [0.3, 1.0, 3, 10, 30] {
+                result.geometry?.lambda = lambda
+                result.geometry?.solve()
+                for blend in [0.25, 0.5, 0.75, 1.0] {
+                    result.blend = blend
+                    let error = result.score(tests)
+                    if error < mix.error { mix = (error, lambda, blend) }
+                }
+            }
+        }
+        result.geometry?.lambda = mix.lambda
+        result.geometry?.solve()
+        result.blend = mix.blend
+        result.error = mix.error
         return result
     }
 

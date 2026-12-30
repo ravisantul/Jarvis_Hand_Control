@@ -41,6 +41,7 @@ struct PanelView: View {
             Divider()
 
             Menu("Mai multe") {
+                Button("Resetează calibrarea mâinilor (repornește apoi)") { CalibrationReset.run() }
                 Button("Cheie API Claude…") { APIKey.askUser() }
                 Button("Ghid de pornire") { coordinator.showGuide() }
                 Button("Diagnostic") { coordinator.showDiagnostics() }
@@ -77,90 +78,6 @@ struct PanelView: View {
         }
         .buttonStyle(.borderedProminent)
         .tint(coordinator.mode == mode ? .accentColor : .gray)
-    }
-}
-
-// Asistentul de pornire: permisiuni, calibrare, exercițiu.
-struct GuideView: View {
-    @ObservedObject var coordinator: AppCoordinator
-    @ObservedObject var model: DiagnosticsModel
-    let finish: () -> Void
-    @State private var step = 0
-    @State private var refresh = 0
-    private let clock = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text(["1. Permisiuni", "2. Calibrare", "3. Exercițiu"][step]).font(.title2.bold())
-
-            if step == 0 {
-                permissions.id(refresh)
-            } else if step == 1 {
-                Text("Stai cum stai de obicei, cu lumina din față. Pornește un mod, apoi calibrează.")
-                Button("Calibrează mâinile") {
-                    coordinator.startHands()
-                    coordinator.calibrate()
-                }
-                Button("Calibrează ochii") { coordinator.calibrateEyes() }
-                Text("Capul nu are nevoie de calibrare.").foregroundStyle(.secondary)
-            } else {
-                Button("Pornește modul mâini") { coordinator.startHands() }
-                Text("Încearcă pe rând:")
-                Text("• arătător ridicat: miști cursorul")
-                Text("• pinch: tragi o fereastră")
-                Text("• degetul mare desfăcut, lipit, desfăcut: click")
-                Text("• trei degete: scroll    • rock: volum")
-                Text("Văd acum: " + (model.hands.first?.gesture.title ?? "nicio mână")).font(.title3)
-            }
-
-            Spacer()
-
-            HStack {
-                if step > 0 { Button("Înapoi") { step -= 1 } }
-                Spacer()
-                Button(step < 2 ? "Continuă" : "Gata") {
-                    if step < 2 { step += 1 } else { finish() }
-                }
-                .keyboardShortcut(.defaultAction)
-            }
-        }
-        .padding(24)
-        .frame(width: 460, height: 420)
-        .onReceive(clock) { _ in
-            if step == 0 { refresh += 1 }
-        }
-    }
-
-    private var permissions: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            row("Cameră", AVCaptureDevice.authorizationStatus(for: .video) == .authorized, "?Privacy_Camera")
-            row("Microfon", AVCaptureDevice.authorizationStatus(for: .audio) == .authorized, "?Privacy_Microphone")
-            row("Recunoaștere vocală", SFSpeechRecognizer.authorizationStatus() == .authorized,
-                "?Privacy_SpeechRecognition")
-            row("Controlul Mac-ului", CGPreflightPostEventAccess(), "")
-            row("Captură ecran (lupă)", CGPreflightScreenCaptureAccess(), "?Privacy_ScreenCapture")
-            Text("Pentru control: Privacy & Security → System & App Protection Override → + și alege aplicația.")
-                .font(.caption)
-            Button("Arată aplicația în Finder") {
-                NSWorkspace.shared.activateFileViewerSelecting([Bundle.main.bundleURL])
-            }
-        }
-    }
-
-    private func row(_ name: String, _ granted: Bool, _ pane: String) -> some View {
-        HStack {
-            Image(systemName: granted ? "checkmark.circle.fill" : "exclamationmark.circle")
-                .foregroundStyle(granted ? .green : .orange)
-            Text(name)
-            Spacer()
-            if !granted {
-                Button("Deschide") {
-                    if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security\(pane)") {
-                        NSWorkspace.shared.open(url)
-                    }
-                }
-            }
-        }
     }
 }
 

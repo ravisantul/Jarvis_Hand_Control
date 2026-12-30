@@ -3,6 +3,7 @@ import Combine
 import AVFoundation
 import AppKit
 import SwiftUI
+import CoreLocation
 
 @MainActor
 final class AppCoordinator: ObservableObject {
@@ -33,6 +34,9 @@ final class AppCoordinator: ObservableObject {
 
     private let help = HelpPanel()
     private var guideWindow: NSWindow?
+    @Published private(set) var wakeCount = 0
+
+    var locationStatus: CLAuthorizationStatus { CLLocationManager().authorizationStatus }
     private var activity: NSObjectProtocol?
 
     var icon: String {
@@ -92,13 +96,22 @@ final class AppCoordinator: ObservableObject {
     func showGuide() {
         if guideWindow == nil {
             let view = GuideView(coordinator: self, model: diagnostics) { [weak self] in
-                UserDefaults.standard.set(true, forKey: "guideDone")
+                UserDefaults.standard.set(true, forKey: "tutorialDone")
                 self?.guideWindow?.close()
             }
             let window = NSWindow(contentViewController: NSHostingController(rootView: view))
             window.title = "Bun venit la Jarvis"
             window.isReleasedWhenClosed = false
             guideWindow = window
+            // Închiderea din butonul roșu oprește și exercițiul.
+            NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification,
+                                                   object: window, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    UserDefaults.standard.set(true, forKey: "tutorialDone")
+                    self?.goIdle()
+                    self?.guideWindow = nil
+                }
+            }
         }
         guideWindow?.center()
         guideWindow?.makeKeyAndOrderFront(nil)
@@ -115,6 +128,8 @@ final class AppCoordinator: ObservableObject {
         }
     }
 
+    // Trebuie să fie prima: camera și gesturile citesc setările la creare.
+    private let migration: Void = CalibrationReset.runOnce()
     private let listener = WakeWordListener()
     private var lastSeen = Date()
     private var presenceTimer: Timer?
@@ -132,14 +147,39 @@ final class AppCoordinator: ObservableObject {
     private var diagnosticsWindow: NSWindow?
 
     init() {
-        listener.onWakeWord = { [weak self] command in
-            Task { @MainActor in self?.wake(command) }
-        }
         listener.onWakeHeard = { [weak self] in
-            Task { @MainActor in self?.orb.show(.listening) }
+            Task { @MainActor in
+                guard let self else { return }
+                self.conversation += 1 // un răspuns vechi nu mai închide fereastra
+                self.conversing = false
+                self.wakeCount += 1
+                self.thread.showIfUnseen()
+                self.orb.show(.listening, caption: "Listening…")
+                NSSound(named: "Tink")?.play()
+            }
+        }
+        listener.onAck = { [weak self] in
+            Task { @MainActor in
+                guard let self else { return }
+                self.orb.show(.listening, caption: "Yes, sir?")
+                self.voice.speak("Yes sir") {} // fără pauză la microfon
+            }
+        }
+        listener.onWakeWord = { [weak self] command in
+            Task { @MainActor in
+                guard let self else { return }
+                if command.isEmpty {
+                    self.orb.hide(after: 0.5)
+                } else {
+                    self.converse(command)
+                }
+            }
         }
         voice.onWord = { [weak self] in
             MainActor.assumeIsolated { self?.orb.model.lastWord = Date() }
+        }
+        listener.onLevel = { [weak self] level in
+            MainActor.assumeIsolated { self?.orb.setLevel(level) }
         }
         orb.onTap = { [weak self] in self?.wake("") }
         listener.onStopWord = { [weak self] in
@@ -272,7 +312,8 @@ final class AppCoordinator: ObservableObject {
                     guard let self, self.mode == .hands else { return }
                     if !hands.isEmpty { self.lastSeen = Date() }
                     if self.diagnosticsWindow?.isVisible == true || self.guideWindow?.isVisible == true { self.diagnostics.update(hands) }
-                    self.gestures.handle(hands)
+                    // În tutorial doar recunoaștem gesturile, fără să facem nimic pe Mac.
+                    if self.guideWindow?.isKeyWindow != true { self.gestures.handle(hands) }
                 }
             }
         }
@@ -296,7 +337,7 @@ final class AppCoordinator: ObservableObject {
         }
         SystemController.requestAccessibility()
         listener.start()
-        if !UserDefaults.standard.bool(forKey: "guideDone") {
+        if !UserDefaults.standard.bool(forKey: "tutorialDone") {
             Task { [weak self] in
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
                 self?.showGuide()
@@ -355,10 +396,11 @@ final class AppCoordinator: ObservableObject {
         return true
     }
 
+    // Click pe creier: același lucru ca „Hey Jarvis”.
     private func wake(_ command: String) {
         thread.showIfUnseen()
         if command.isEmpty {
-            reply("Yes?", keepListening: true)
+            reply("Yes sir?", keepListening: true)
         } else {
             converse(command)
         }
@@ -369,7 +411,7 @@ final class AppCoordinator: ObservableObject {
         conversing = false
         let q = command.lowercased()
         orb.show(.thinking, caption: command)
-        if q.contains("hand gesture") || q.contains("hand control") {
+        if q.contains("hand gesture") || q.contains("hand control") || q.contains("hand tracking") {
             startHands()
             reply("Hand control on.")
         } else if q.contains("eye tracking") || q.contains("eye control") {
@@ -378,24 +420,63 @@ final class AppCoordinator: ObservableObject {
         } else if q.contains("head control") || q.contains("head tracking") {
             startHead()
             reply("Head control on.")
-        } else if q.hasPrefix("exit") || q.hasPrefix("stop") {
-            goIdle()
-            reply("Goodbye.")
-        } else if q.hasPrefix("open ") {
-            let name = String(command.dropFirst(5))
-            reply(actions.openApp(named: name) ? "Opening \(name)." : "I couldn't find \(name).")
-        } else if q.hasPrefix("type ") {
-            actions.typeText(String(command.dropFirst(5)))
-            orb.hide()
-        } else {
+        } else if !handleAction(q) {
             let turn = conversation
             Task {
                 let text = await brain.answer(command)
-                // Dacă între timp ai început altceva, răspunsul vechi nu mai contează.
                 guard turn == conversation else { return }
                 reply(text, keepListening: brain.needsCity)
             }
         }
+    }
+
+    // Comenzile care fac ceva pe Mac, indiferent cum formulezi fraza.
+    private func handleAction(_ q: String) -> Bool {
+        var words = q.split { !$0.isLetter && !$0.isNumber }.map(String.init)
+        let polite = ["please", "can", "could", "you", "the", "app", "application", "for", "me"]
+        words.removeAll { polite.contains($0) }
+        guard let first = words.first else { return false }
+        let rest = words.dropFirst().joined(separator: " ")
+        let phrase = words.joined(separator: " ")
+
+        if ["exit", "stop", "goodbye"].contains(first) {
+            goIdle()
+            reply("Goodbye.")
+        } else if ["open", "launch", "start"].contains(first), !rest.isEmpty, !rest.contains("timer") {
+            reply(actions.openApp(named: rest) ? "Opening \(rest)." : "I couldn't find \(rest).")
+        } else if ["close", "quit"].contains(first), !rest.isEmpty {
+            if let name = AppFinder.quit(rest) {
+                reply("Closing \(name).")
+            } else {
+                reply("\(rest) is not running.")
+            }
+        } else if first == "type", !rest.isEmpty {
+            actions.typeText(rest)
+            orb.hide()
+        } else if first == "search" || first == "google" {
+            var search = URLComponents(string: "https://www.google.com/search")!
+            search.queryItems = [URLQueryItem(name: "q", value: rest)]
+            if let url = search.url { NSWorkspace.shared.open(url) }
+            reply("Here is what I found.")
+        } else if phrase.contains("volume up") || phrase.contains("louder") {
+            for _ in 0..<3 { actions.changeVolume(up: true) }
+            reply("Louder.")
+        } else if phrase.contains("volume down") || phrase.contains("quieter") {
+            for _ in 0..<3 { actions.changeVolume(up: false) }
+            reply("Quieter.")
+        } else if first == "mute" || first == "unmute" {
+            actions.mediaKey(7)
+            orb.hide()
+        } else if ["play", "pause", "resume"].contains(first), words.count < 3 {
+            actions.mediaKey(16)
+            orb.hide()
+        } else if phrase.contains("screenshot") {
+            actions.shortcut(20, [.maskCommand, .maskShift])
+            reply("Done.")
+        } else {
+            return false
+        }
+        return true
     }
 
     private func reply(_ text: String, keepListening: Bool = false) {
@@ -403,23 +484,35 @@ final class AppCoordinator: ObservableObject {
         let turn = conversation
         conversing = false
         orb.show(.speaking, caption: text)
-        // Microfonul face pauză, ca Jarvis să nu se audă pe sine.
+        orb.model.failed = text.hasPrefix("I couldn't") || text.hasPrefix("Sorry") || text.contains("is not running")
+        // Timpul minim pe ecran, după lungimea răspunsului.
+        let readTime = max(7, Double(text.split(separator: " ").count) * 0.45 + 4)
+        let shownAt = Date()
         listener.pause()
-        voice.speak(text) { [weak self] in
-            guard let self, turn == self.conversation else { return }
+
+        var finished = false
+        let done: () -> Void = { [weak self] in
+            guard let self, !finished, turn == self.conversation else { return }
+            finished = true
             self.listener.resume()
             guard keepListening else {
-                self.orb.hide(after: 4)
+                self.orb.hide(after: max(4, readTime - Date().timeIntervalSince(shownAt)))
                 return
             }
             self.conversing = true
             self.orb.show(.listening, caption: text)
             Task {
-                try? await Task.sleep(nanoseconds: 9_000_000_000)
+                try? await Task.sleep(nanoseconds: 10_000_000_000)
                 guard turn == self.conversation, self.conversing else { return }
                 self.conversing = false
                 self.orb.hide()
             }
+        }
+        voice.speak(text, then: done)
+        // Siguranță: dacă sinteza vocală nu anunță sfârșitul, repornim microfonul oricum.
+        Task {
+            try? await Task.sleep(nanoseconds: UInt64((readTime + 6) * 1_000_000_000))
+            done()
         }
     }
 
@@ -447,6 +540,12 @@ final class AppCoordinator: ObservableObject {
     private func start(_ newMode: Mode, then begin: @escaping @MainActor @Sendable () -> Void) {
         stopTracking()
         mode = newMode
+        if !CGPreflightPostEventAccess() {
+            Task {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                hud.show("Fără permisiune de control: adaugă din nou aplicația în System & App Protection Override")
+            }
+        }
         lastSeen = Date()
         listener.resume()
         AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
@@ -466,7 +565,7 @@ final class AppCoordinator: ObservableObject {
     private func stopTracking() {
         camera.stop()
         eyeCamera.stop()
-        gestures.reset()
+        gestures.endSession()
         eyes.stop()
         head.stop()
         features.stop()
