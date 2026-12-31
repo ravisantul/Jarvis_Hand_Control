@@ -10,7 +10,8 @@ struct Effect {
     let origin: CGPoint // coordonate AppKit (y crește în sus)
     let target: CGPoint
     let color: Color
-    var window: CGRect = .zero // fereastra trasă (coordonate AppKit)
+    var window: CGRect = .zero // destinația ferestrei (coordonate AppKit)
+    var source: CGRect = .zero // de unde pleacă
 
     var duration: Double {
         switch kind {
@@ -35,11 +36,13 @@ private struct EffectView: View {
                 switch effect.kind {
                 case .travel:
                     // Fără fereastră, particulele înconjoară doar ținta.
-                    var rect = CGRect(x: effect.target.x - 60, y: effect.target.y - 40, width: 120, height: 80)
-                    if effect.window.width > 0 { rect = effect.window }
-                    let top = local(CGPoint(x: rect.minX, y: rect.maxY))
-                    pull(&context, time, brain: local(effect.origin), grab: local(effect.target),
-                         window: CGRect(origin: top, size: rect.size))
+                    let around = CGRect(x: effect.target.x - 60, y: effect.target.y - 40, width: 120, height: 80)
+                    func box(_ rect: CGRect) -> CGRect {
+                        CGRect(origin: local(CGPoint(x: rect.minX, y: rect.maxY)), size: rect.size)
+                    }
+                    let hasWindow = effect.window.width > 0
+                    pull(&context, time, brain: local(effect.origin),
+                         from: box(hasWindow ? effect.source : around), to: box(hasWindow ? effect.window : around))
                 case .ripple:
                     let center = local(effect.origin)
                     for ring in 0..<3 {
@@ -56,6 +59,7 @@ private struct EffectView: View {
                 }
             }
         }
+        .ignoresSafeArea()
     }
 
     // Pornire și oprire lină (accelerația începe și se termină la zero).
@@ -64,13 +68,19 @@ private struct EffectView: View {
         return t * t * t * (t * (t * 6 - 15) + 10)
     }
 
-    // Particulele pleacă din creier, apucă fereastra, o trag la locul ei și se întorc.
+    // Particulele pleacă din creier, apucă fereastra, o trag la destinație și se întorc.
     private func pull(_ context: inout GraphicsContext, _ time: Double, brain: CGPoint,
-                      grab: CGPoint, window: CGRect) {
-        let count = 320
-        let offset = CGPoint(x: grab.x - window.midX, y: grab.y - window.midY)
-        var glow = context
-        glow.addFilter(.blur(radius: 6))
+                      from: CGRect, to: CGRect) {
+        // Numărul de particule crește cu mărimea ferestrei, ca marginea să fie continuă.
+        let count = Int(min(max((from.width + from.height) / 2.5, 500), 1600))
+
+        // Fereastra și conturul se mișcă după aceeași curbă.
+        func frame(_ moment: Double) -> CGRect {
+            let t = CGFloat(ease((moment - 0.8) / 1.0))
+            return CGRect(x: from.minX + (to.minX - from.minX) * t, y: from.minY + (to.minY - from.minY) * t,
+                          width: from.width + (to.width - from.width) * t,
+                          height: from.height + (to.height - from.height) * t)
+        }
 
         // Al i-lea punct de pe conturul ferestrei.
         func edge(_ fraction: CGFloat, _ rect: CGRect) -> CGPoint {
@@ -90,40 +100,42 @@ private struct EffectView: View {
 
         func position(_ index: Int, _ moment: Double) -> CGPoint {
             let node = BrainShape.nodes[index % BrainShape.nodes.count]
-            let delay = Double(index % 29) / 29 * 0.18
+            let delay = Double(index % 29) / 29 * 0.15
             let home = CGPoint(x: brain.x + CGFloat(node.x * 88), y: brain.y + CGFloat(node.y * 88))
-            let angle = Double(index) * 2.39996 + moment * 5
-            let ring = Double(12 + index % 40)
-            let cloud = CGPoint(x: grab.x + CGFloat(cos(angle) * ring), y: grab.y + CGFloat(sin(angle) * ring))
-
-            // Fereastra se mișcă după aceeași curbă ca particulele.
-            let drag = ease((moment - 0.8) / 1.0)
-            let rect = window.offsetBy(dx: offset.x * CGFloat(1 - drag), dy: offset.y * CGFloat(1 - drag))
-            let wobble = CGFloat(sin(moment * 9 + Double(index)) * 4)
-            var held = edge(CGFloat(index) / CGFloat(count), rect.insetBy(dx: -8, dy: -8))
-            held.x += wobble
-            held.y += wobble
-
-            let go = ease((moment - delay) / 0.6)
-            let bend = CGFloat((Double(index % 19) / 19 - 0.5) * 240) * CGFloat(sin(go * .pi))
-            var p = mix(home, cloud, go)
+            var held = edge(CGFloat(index) / CGFloat(count), frame(moment))
+            held.x += CGFloat(sin(moment * 9 + Double(index)) * 2.5)
+            held.y += CGFloat(cos(moment * 8 + Double(index)) * 2.5)
+            let go = ease((moment - delay) / 0.65)
+            var p = mix(home, held, go)
+            let bend = CGFloat((Double(index % 19) / 19 - 0.5) * 200) * CGFloat(sin(go * .pi))
             p.x += bend
             p.y -= abs(bend) * 0.4
-            p = mix(p, held, ease((moment - 0.62) / 0.35))
             return mix(p, home, ease((moment - 1.95 - delay) / 0.7))
         }
 
+        // Toate liniile și punctele se desenează dintr-o dată: mult mai fluid.
+        var trails = Path()
+        var dots = Path()
         for index in 0..<count {
             let now = position(index, time)
-            var trail = Path()
-            trail.move(to: position(index, time - 0.035))
-            trail.addLine(to: now)
-            let style = StrokeStyle(lineWidth: index % 6 == 0 ? 3.5 : 2, lineCap: .round)
-            glow.stroke(trail, with: .color(effect.color), style: style)
-            context.stroke(trail, with: .color(index % 7 == 0 ? .white : effect.color), style: style)
-            let r: CGFloat = index % 6 == 0 ? 2.6 : 1.6
-            context.fill(Path(ellipseIn: CGRect(x: now.x - r, y: now.y - r, width: r * 2, height: r * 2)),
-                         with: .color(.white.opacity(0.9)))
+            trails.move(to: position(index, time - 0.03))
+            trails.addLine(to: now)
+            let r: CGFloat = index % 6 == 0 ? 2.6 : 1.7
+            dots.addEllipse(in: CGRect(x: now.x - r, y: now.y - r, width: r * 2, height: r * 2))
+        }
+        var glow = context
+        glow.addFilter(.blur(radius: 5))
+        let style = StrokeStyle(lineWidth: 3, lineCap: .round)
+        glow.stroke(trails, with: .color(effect.color), style: style)
+        context.stroke(trails, with: .color(effect.color), style: style)
+        context.fill(dots, with: .color(.white.opacity(0.9)))
+
+        // Linie exact pe marginea ferestrei, cât particulele o țin.
+        let held = ease((time - 0.65) / 0.2) * (1 - ease((time - 1.9) / 0.2))
+        if held > 0.01 {
+            let outline = Path(roundedRect: frame(time), cornerRadius: 12)
+            glow.stroke(outline, with: .color(effect.color.opacity(held)), lineWidth: 8)
+            context.stroke(outline, with: .color(.white.opacity(held * 0.85)), lineWidth: 2)
         }
     }
 }
@@ -147,7 +159,9 @@ final class EffectPlayer {
             panel.ignoresMouseEvents = true
             panel.hidesOnDeactivate = false
             panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-            panel.contentView = NSHostingView(rootView: EffectView(effect: effect, screen: screen.frame))
+            let host = NSHostingView(rootView: EffectView(effect: effect, screen: screen.frame))
+            host.sizingOptions = [] // fereastra rămâne cât tot monitorul
+            panel.contentView = host
             panel.setFrame(screen.frame, display: true)
             panel.orderFrontRegardless()
             return panel
@@ -166,44 +180,47 @@ final class EffectPlayer {
     }
 }
 
-// Trage fereastra aplicației din punctul de apucare până la locul ei.
+// Mută fereastra aplicației de la un dreptunghi la altul, în același ritm cu particulele.
 @MainActor
 final class WindowPuller {
     private var timer: Timer?
     private var restore: (() -> Void)?
+    private let mover = WindowMover()
 
+    // Așteaptă până când fereastra își termină deschiderea și are mărimea finală.
     func prepare(_ name: String) async -> (window: AXUIElement, rect: CGRect)? {
         guard let url = AppFinder.find(name), let bundle = Bundle(url: url)?.bundleIdentifier else { return nil }
-        for _ in 0..<25 {
+        var last: CGRect?
+        var latest: (window: AXUIElement, rect: CGRect)?
+        for _ in 0..<30 {
             if let app = NSRunningApplication.runningApplications(withBundleIdentifier: bundle).first,
                let found = AppLocator.window(app) {
-                return found
+                if found.rect == last { return found }
+                last = found.rect
+                latest = found
             }
-            try? await Task.sleep(nanoseconds: 100_000_000)
+            try? await Task.sleep(nanoseconds: 150_000_000)
         }
-        return nil
+        return latest
     }
 
-    // `grab` și `rect` sunt în coordonate AppKit.
-    func pull(_ window: AXUIElement, rect: CGRect, from grab: CGPoint, start: Date) {
+    // Dreptunghiurile sunt în coordonate AppKit.
+    func move(_ window: AXUIElement, from: CGRect, to: CGRect, start: Date) {
         finish()
         let top = NSScreen.screens.first?.frame.maxY ?? 0
-        let final = CGPoint(x: rect.minX, y: top - rect.maxY)
-        let begin = CGPoint(x: final.x + grab.x - rect.midX, y: final.y - (grab.y - rect.midY))
-        func move(_ origin: CGPoint) {
-            var origin = origin
-            if let value = AXValueCreate(.cgPoint, &origin) {
-                AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, value)
-            }
-        }
-        // Orice s-ar întâmpla, fereastra ajunge înapoi la locul ei.
-        restore = { move(final) }
-        move(begin)
+        let begin = CGPoint(x: from.minX, y: top - from.maxY)
+        let end = CGPoint(x: to.minX, y: top - to.maxY)
+        let mover = self.mover
+        // Orice s-ar întâmpla, fereastra ajunge la destinație cu mărimea corectă.
+        restore = { mover.move(window, to: end, size: to.size) }
+        mover.move(window, to: begin)
         let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
                 let x = min(max((Date().timeIntervalSince(start) - 0.8) / 1.0, 0), 1)
                 let t = CGFloat(x * x * x * (x * (x * 6 - 15) + 10))
-                move(CGPoint(x: begin.x + (final.x - begin.x) * t, y: begin.y + (final.y - begin.y) * t))
+                // Doar poziția se animă; redimensionarea la fiecare cadru ar sacada.
+                mover.move(window, to: CGPoint(x: begin.x + (end.x - begin.x) * t,
+                                               y: begin.y + (end.y - begin.y) * t))
                 if x >= 1 { self?.finish() }
             }
         }
@@ -226,9 +243,13 @@ enum AppLocator {
     static func window(_ app: NSRunningApplication) -> (window: AXUIElement, rect: CGRect)? {
         let element = AXUIElementCreateApplication(app.processIdentifier)
         AXUIElementSetMessagingTimeout(element, 0.1)
-        guard let windows = attribute(element, kAXWindowsAttribute) as? [AXUIElement],
-              let window = windows.first,
-              let position = attribute(window, kAXPositionAttribute),
+        var chosen = attribute(element, kAXMainWindowAttribute) ?? attribute(element, kAXFocusedWindowAttribute)
+        if chosen == nil {
+            chosen = (attribute(element, kAXWindowsAttribute) as? [AXUIElement])?.first
+        }
+        guard let chosen else { return nil }
+        let window = chosen as! AXUIElement
+        guard let position = attribute(window, kAXPositionAttribute),
               let size = attribute(window, kAXSizeAttribute) else { return nil }
         var origin = CGPoint.zero
         var extent = CGSize.zero

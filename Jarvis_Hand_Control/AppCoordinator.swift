@@ -451,7 +451,22 @@ final class AppCoordinator: ObservableObject {
         let rest = words.dropFirst().joined(separator: " ")
         let phrase = words.joined(separator: " ")
 
-        if ["exit", "stop", "goodbye", "bye"].contains(first) {
+        let mentionsDisplay = words.contains { ["display", "displays", "monitor", "monitors", "screen", "screens"].contains($0) }
+        if ["show", "identify"].contains(first), mentionsDisplay, !phrase.contains("screenshot") {
+            Displays.identify()
+            let count = NSScreen.screens.count
+            reply("I see \(count) display\(count == 1 ? "" : "s").")
+        } else if first == "set", mentionsDisplay, words.contains(where: { $0 == "main" || $0 == "primary" }) {
+            let numbers = Displays.numbers(in: words.filter { $0 != "main" && $0 != "primary" && $0 != "as" })
+            if let number = numbers.first, Displays.setMain(number) {
+                Displays.identify()
+                reply("Display \(number) is now the main one.")
+            } else {
+                reply("I couldn't find that display.")
+            }
+        } else if first == "move", mentionsDisplay {
+            moveWindow(words)
+        } else if ["exit", "stop", "goodbye", "bye"].contains(first) {
             goIdle()
             reply("Goodbye.", dismiss: true)
         } else if ["open", "launch", "start"].contains(first), !rest.isEmpty, !rest.contains("timer") {
@@ -516,6 +531,47 @@ final class AppCoordinator: ObservableObject {
             return false
         }
         return true
+    }
+
+    // „move Safari from display one to display two”
+    private func moveWindow(_ words: [String]) {
+        let numbers = Displays.numbers(in: words)
+        guard let target = numbers.last else {
+            reply("To which display?")
+            return
+        }
+        let end = words.firstIndex { ["from", "to", "on"].contains($0) } ?? words.count
+        let name = words[1..<max(end, 1)].joined(separator: " ")
+        let app: NSRunningApplication?
+        if ["", "this", "window", "this window", "it"].contains(name) {
+            app = NSWorkspace.shared.frontmostApplication
+        } else {
+            let wanted = AppFinder.find(name).flatMap { Bundle(url: $0)?.bundleIdentifier }
+            app = NSWorkspace.shared.runningApplications.first { $0.bundleIdentifier == wanted && wanted != nil }
+        }
+        guard let app, let found = AppLocator.window(app) else {
+            reply("I couldn't find an open window for \(name.isEmpty ? "that" : name).")
+            return
+        }
+        guard let destination = Displays.destination(for: found.rect, on: target) else {
+            reply("I couldn't find display \(target). I see \(NSScreen.screens.count).")
+            return
+        }
+        if numbers.count > 1, let current = Displays.number(of: found.rect), current != numbers[0] {
+            reply("Moving it from display \(current) to display \(target).")
+        } else {
+            reply("Moving to display \(target).")
+        }
+        app.activate()
+        orb.carry(found.window, from: found.rect, to: destination)
+    }
+
+    func identifyDisplays() {
+        Displays.identify()
+    }
+
+    func setMainDisplay(_ number: Int) {
+        if Displays.setMain(number) { Displays.identify() }
     }
 
     private var topCenter: CGPoint {

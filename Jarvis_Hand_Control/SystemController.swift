@@ -4,7 +4,7 @@ import ApplicationServices
 
 // Mută ferestrele pe o coadă separată: dacă o aplicație răspunde încet,
 // cursorul nu se blochează, iar pozițiile vechi sunt sărite.
-private final class WindowMover: @unchecked Sendable {
+final class WindowMover: @unchecked Sendable {
     private let queue = DispatchQueue(label: "Jarvis.Windows", qos: .userInteractive)
     private let lock = NSLock()
     private var pending: (window: AXUIElement, origin: CGPoint, size: CGSize?)?

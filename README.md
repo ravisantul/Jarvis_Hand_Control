@@ -20,6 +20,10 @@ Say "Hey Jarvis" and an animated orb appears in the corner. Ask in the same brea
 
 Create a key in the [Anthropic Console](https://console.anthropic.com), copy it, then choose **Mai multe → Cheie API Claude…** in the panel. The key is stored in the macOS Keychain. API use is billed to your account, including web searches. When a key is set, general questions and recent conversation turns are sent to Anthropic.
 
+## 🖥️ Displays
+
+Display 1 is the main display; the others are numbered left to right and detected when you give a command. Say "Hey Jarvis, show displays", "move Safari from display one to display two", "move this to display two" or "set display two as main". The panel has the same options.
+
 ## Why Jarvis?
 
 Jarvis is a native macOS experiment that combines several Apple frameworks into one interactive assistant:

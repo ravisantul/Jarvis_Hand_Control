@@ -40,6 +40,13 @@ struct PanelView: View {
 
             Divider()
 
+            Menu("Monitoare (\(NSScreen.screens.count))") {
+                Button("Arată numerele") { coordinator.identifyDisplays() }
+                ForEach(Array(1...max(NSScreen.screens.count, 1)), id: \.self) { number in
+                    Button("Fă monitorul \(number) principal") { coordinator.setMainDisplay(number) }
+                }
+            }
+
             Menu("Mai multe") {
                 Button("Resetează calibrarea mâinilor (repornește apoi)") { CalibrationReset.run() }
                 Button("Cheie API Claude…") { APIKey.askUser() }

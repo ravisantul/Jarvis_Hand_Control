@@ -113,7 +113,7 @@ final class WakeWordListener: @unchecked Sendable {
 
         let request = SFSpeechAudioBufferRecognitionRequest()
         request.shouldReportPartialResults = true
-        request.contextualStrings = AppFinder.all().prefix(70).map { "Open " + $0.url.deletingPathExtension().lastPathComponent } + ["Hey Jarvis", "Stop Jarvis", "Exit", "help", "note", "remember", "quick check", "save profile", "comfort zone", "calibrate gestures",
+        request.contextualStrings = AppFinder.all().prefix(70).map { "Open " + $0.url.deletingPathExtension().lastPathComponent } + ["Hey Jarvis", "Stop Jarvis", "Exit", "help", "note", "remember", "move", "display one", "display two", "display three", "show displays", "quick check", "save profile", "comfort zone", "calibrate gestures",
                                      "privacy", "save layout", "restore layout", "where was I", 
                                      "quiet mode", "draw", "media pause",
                                      "head control", "eye tracking", "hand gestures", "Open", "Type", "Calibrate"]
