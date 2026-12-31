@@ -24,6 +24,10 @@ Create a key in the [Anthropic Console](https://console.anthropic.com), copy it,
 
 Display 1 is the main display; the others are numbered left to right and detected when you give a command. Say "Hey Jarvis, show displays", "move Safari from display one to display two", "move this to display two" or "set display two as main". The panel has the same options.
 
+## 📊 Briefings
+
+Ask "tell me about …", "who is …" or "explain …". Jarvis answers "For you, sir", builds an on-screen briefing with cards and pictures, narrates them one by one and asks what to explore next. With an API key Claude writes the script; without one, text and images come from Wikipedia. Say "close" or press the button to dismiss it.
+
 ## Why Jarvis?
 
 Jarvis is a native macOS experiment that combines several Apple frameworks into one interactive assistant:
